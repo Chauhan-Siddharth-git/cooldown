@@ -264,27 +264,40 @@ SITES = {
         "emoji": "🤙",
         "group": "main",
     },
+    # The KEYS "youtube" / "spotify" / "puzzmo" below are history, not descriptions: every
+    # Redis key (usage:, entries:, active_token:...) and every chart colour is keyed by them,
+    # so renaming one orphans its history and repaints the chart. The entries have since
+    # become categories -- Video (YouTube + Vimeo), Music (Spotify + SoundCloud), Games
+    # (Puzzmo + browser Tetris) -- because the six-colour chart ceiling forbids a site of
+    # its own. Which hosts belong to which entry is addon.SITES; here only the label, and
+    # the hosts a return URL may point at: "also" are suffix domains beyond home's own,
+    # "also_exact" are exact hosts (an apex-only site, whose other subdomains stay
+    # tunneled and so would be an ungated place to "return" to). tests pin both against
+    # addon.SITES and gen_allow_hosts.APEX_PAGE_HOSTS; app.py cannot import addon (mitmproxy).
     "youtube": {
         "home": "https://www.youtube.com",
+        "also_exact": ["vimeo.com", "player.vimeo.com"],
         # 15 -> 10 min on 2026-09-16. See the pre-registration in PLAN.md; do not change
         # this or anything else affecting usage before 2026-10-01.
         "budget_seconds": 10 * 60,
-        "label": "YouTube",
+        "label": "Video",
         "emoji": "🎬",
         "group": "main",
     },
     "spotify": {
         "home": "https://open.spotify.com",
+        "also_exact": ["soundcloud.com", "m.soundcloud.com", "w.soundcloud.com"],
         "budget_seconds": 7 * 60,   # 10 -> 7 min (PLAN.md experiment)
-        "label": "Spotify",
+        "label": "Music",
         "emoji": "🎧",
         "group": "main",
     },
     "puzzmo": {
         "home": "https://www.puzzmo.com/today/",
+        "also": ["freetetris.org", "tetris.com", "tetr.io", "jstris.jezevec10.com"],
         "budget_seconds": 7 * 60,   # 10 -> 7 min (PLAN.md experiment)
-        "label": "Puzzmo",
-        "emoji": "🧩",
+        "label": "Games",
+        "emoji": "🎮",
         "group": "main",
     },
     # News is a CATEGORY, not one site: it matches the whole NEWS_DOMAINS list and
@@ -962,7 +975,7 @@ BUDGET_PAGE = """
         </div>
         <!-- Absolute links to the BOX, not relative ones onto the gated site: the
              dashboard deliberately no longer exists on this origin. -->
-        <div class="foots">{% if mon %}<a class="foot" href="{{ mon }}/stats?from={{ site }}">Usage stats</a><a class="foot" href="{{ mon }}/health?from={{ site }}">Pi health</a>{% endif %}<button class="infobtn" id="bgInfoBtn" type="button" aria-label="What is the moving background?">i</button></div>
+        <div class="foots">{% if mon %}<a class="foot" href="{{ mon }}/stats?from={{ site }}{% if at %}&at={{ at|urlencode }}{% endif %}">Usage stats</a><a class="foot" href="{{ mon }}/health?from={{ site }}{% if at %}&at={{ at|urlencode }}{% endif %}">Pi health</a>{% endif %}<button class="infobtn" id="bgInfoBtn" type="button" aria-label="What is the moving background?">i</button></div>
         <div class="bgpanel" id="bgPanel">
             <h2>The moving background</h2>
             <p>A live picture of the web traffic passing through this box right now.</p>
@@ -1348,6 +1361,8 @@ STATS_PAGE = """
         </div>
     </div>
 
+    {% if google_line %}<div class="live" style="margin-bottom:12px">{{ google_line }}</div>
+    {% endif %}
     <div class="card" style="margin-bottom:12px">
         <h2>Why you reach for it &mdash; last {{ why.days }} days</h2>
         {% if why.total %}
@@ -2191,15 +2206,43 @@ def _safe_next(site, nxt):
     host = u.hostname
     if not host:
         return ""
-    # Which domains count as "same site" for the return URL. News is a category, so
-    # any host in NEWS_DOMAINS (or a subdomain) is valid — that's how Enter returns you
-    # to the specific article you opened. Other sites match their home's domain.
+    return nxt if _host_on_site(site, host) else ""
+
+
+def _host_on_site(site, host):
+    """Is `host` one a return URL for `site` may point at? News is a category, so any host
+    in NEWS_DOMAINS (or a subdomain) is valid -- that is how Enter returns you to the
+    specific article you opened. Other sites match their home's registrable domain, plus
+    the entry's "also" suffix domains and "also_exact" hosts: the merged entries (Video
+    holds Vimeo, Music holds SoundCloud, Games holds the Tetris sites) must return you to
+    the host you were on, not to their historical home.
+    """
+    host = (host or "").lower()
     if site == "news":
-        domains = NEWS_DOMAINS
+        domains, exact = NEWS_DOMAINS, []
     else:
-        home_host = urlparse(SITES[site]["home"]).hostname or ""
+        cfg = SITES[site]
+        home_host = urlparse(cfg["home"]).hostname or ""
         domains = [".".join(home_host.split(".")[-2:])] if home_host else []   # www.reddit.com -> reddit.com
-    return nxt if any(host == d or host.endswith("." + d) for d in domains) else ""
+        domains = domains + cfg.get("also", [])
+        exact = cfg.get("also_exact", [])
+    return host in exact or any(host == d or host.endswith("." + d) for d in domains)
+
+
+_AT_RE = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")
+
+
+def _validated_host(site, host):
+    """`host` if it is a plain hostname on `site` (no port, userinfo, path or case games),
+    else "". For ?at=, which carries the host the user was on through the dashboard."""
+    host = (host or "").lower()
+    return host if _AT_RE.fullmatch(host) and _host_on_site(site, host) else ""
+
+
+def _gate_host(site):
+    """The host the user was actually on, from the validated return URL, else ""."""
+    nxt = _safe_next(site, request.args.get("next", ""))
+    return (urlparse(nxt).hostname or "") if nxt else ""
 
 # The lockout window: a pixel-art picture drawn on a canvas by one script, inlined into the
 # gate when you are locked out. Two take turns, switching with every lockout: a Red Line car
@@ -2255,7 +2298,7 @@ def render_gate(site, label, *, overline, message, title="", mood="wait",
         site=site, label=label, overline=overline, title=title, message=message, mood=mood,
         can_enter=can_enter, button_text=button_text, headline=headline,
         countdown=int(countdown),
-        refresh=refresh, next_url=next_url,
+        refresh=refresh, next_url=next_url, at=_try(lambda: _gate_host(site), ""),
         show_reflect=show_reflect, reflect_q=reflect_q,
         regret_json=_try(regret_pairs, ""),
         enter_pause=ENTER_PAUSE_SECONDS,
@@ -3183,6 +3226,26 @@ def index():
     origin, "http://<box>:5000" is an address people actually type — and it used to 404."""
     return redirect('/stats')
 
+def witness_line(now):
+    """"Google (not gated): N min today, M this week", or "" when there is nothing to say.
+
+    Read-only, from addon.py's witness_hour:{day}:{hh}:google:{client} seconds -- a
+    stopwatch on www.google.com that is never charged to the budget (PLAN.md, "Google
+    witness"). Hidden when empty so a box without the witness shows nothing at all.
+    "This week" is today and the six days before it. The keys are built, not scanned
+    (a SCAN walks the whole keyspace, and /stats has a round-trip ceiling): clients come
+    from client_last_seen, which addon.note_client keys the same way the witness does.
+    """
+    clients = sorted(_try(lambda: r.hkeys("client_last_seen"), []) or [])
+    if not clients:
+        return ""
+    sfx = [f"{h:02d}:google:{c}" for h in range(24) for c in clients]
+    vals = _mget_floats(_day_keys("witness_hour", 7, now, sfx))     # oldest day first
+    secs = [sum(vals[i * len(sfx):(i + 1) * len(sfx)]) for i in range(7)]
+    if not any(secs):
+        return ""
+    return f"Google (not gated): {int(secs[-1] // 60)} min today, {int(sum(secs) // 60)} this week"
+
 @app.route('/stats')
 def stats():
     now = time.time()
@@ -3285,7 +3348,8 @@ def stats():
     worth = worth_summary()
     return render_page(STATS_PAGE, why=why, worth=worth, series=series,
         days=days, today_min=today_min, week_avg=week_avg,
-        trend=trend, trend_cls=trend_cls, live_line=live_line, stale=stale, cd=cd)
+        trend=trend, trend_cls=trend_cls, live_line=live_line, stale=stale, cd=cd,
+        google_line=witness_line(now))
 
 def reset_day(now=None):
     """Which day's reset the current moment belongs to. Before NIGHT_END_HOUR you are
@@ -3460,8 +3524,13 @@ def back_to_gate():
     site = _try(lambda: request.args.get("from", ""), "")
     if site not in SITES:
         return {"back_url": "", "back_label": "", "qs": ""}
-    return {"back_url": SITES[site]["home"], "back_label": SITES[site]["label"],
-            "qs": f"?from={site}"}
+    # The host the gate saw you on (?at=), so a Vimeo user goes back to vimeo.com and not
+    # to the entry's historical home. Validated as a plain hostname on THIS site; anything
+    # else is dropped and the home stands, so it cannot be bent into an open redirect.
+    at = _try(lambda: _validated_host(site, request.args.get("at", "")), "")
+    return {"back_url": f"https://{at}/" if at else SITES[site]["home"],
+            "back_label": SITES[site]["label"],
+            "qs": f"?from={site}" + (f"&at={at}" if at else "")}
 
 @app.context_processor
 def _inject_theme():
@@ -4227,6 +4296,13 @@ FINDINGS = {
         "would go unnoticed.",
         "Use a gated site for a minute. If this has not cleared by the next hourly "
         "check, look at the proxy's log for errors."),
+    "witness_silent": ("watchers",
+        "The Google stopwatch has recorded nothing for 3 days.",
+        "Your phone is using the box, but the measurement of time on www.google.com wrote "
+        "no data. Usually QUIC (UDP 443) has been unblocked, or the proxy's allow-list "
+        "was regenerated without the witness host. It only measures; nothing is blocked.",
+        "On the Pi: check the UDP 443 reject rule is in place, and that the proxy unit's "
+        "--allow-hosts still matches python3 deploy/gen_allow_hosts.py."),
     # --- features: is the tool actually recording what it should? ---
     "reflect_silent": ("features",
         "The “why are you here?” prompt hasn't recorded anything in 3 days.",

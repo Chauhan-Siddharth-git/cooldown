@@ -14,7 +14,7 @@ def gate(client, site="reddit"):
 
 def test_day_enter_page(client, rdb, day):
     html = gate(client, "youtube")
-    assert "Enter YouTube" in html
+    assert f"Enter {budget.SITES['youtube']['label']}" in html
     cap = budget.SITES["youtube"]["budget_seconds"]
     assert f"{cap // 60}:{cap % 60:02d}" in html   # full budget as the headline
     assert "/budget/stats" not in html           # the dashboard is NOT on this origin
@@ -40,14 +40,14 @@ def test_gate_hides_dashboard_links_when_the_box_has_no_address(client, rdb, day
     html = gate(client, "youtube")
     assert "Usage stats" not in html
     assert "Pi health" not in html
-    assert "Enter YouTube" in html               # the gate itself still works
+    assert f"Enter {budget.SITES['youtube']['label']}" in html               # the gate itself still works
 
 
 def test_day_site_spent_steers_no_cooldown(client, rdb, day):
     rdb.set("spent:main", budget.SITES["reddit"]["budget_seconds"])
     html = gate(client, "reddit")
     assert "Reddit is done for now" in html
-    assert "YouTube" in html                     # steer to remaining time
+    assert budget.SITES["youtube"]["label"] in html                     # steer to remaining time
     assert rdb.get("cooldown:main") is None
 
 
@@ -711,3 +711,20 @@ def test_findings_survive_the_real_audit_reader_to_the_page(client, rdb, tmp_pat
     assert "Open a gated site and check the prompt appears" in html, "the finding did not reach the page"
     assert "can't describe yet" not in html, "fell back to the unexplained-finding message"
     assert "No security problems" in html
+
+
+def test_stats_google_line_is_hidden_when_empty_and_reads_the_witness(rdb, client):
+    """The Google witness line on /stats: read-only, hidden without data, today + 7 days."""
+    import app as budget
+    assert "Google (not gated)" not in client.get("/stats").get_data(as_text=True)
+    now = time.time()
+    rdb.hset("client_last_seen", "100.64.0.9", f"{now:.0f}")
+    assert "Google (not gated)" not in client.get("/stats").get_data(as_text=True), \
+        "a phone with no witness seconds must show nothing"
+    today = time.strftime("%Y-%m-%d", budget.local_acct(now))
+    wk = time.strftime("%Y-%m-%d", budget.local_acct(now - 3 * 86400))
+    rdb.set(f"witness_hour:{today}:09:google:100.64.0.9", 600)
+    rdb.set(f"witness_hour:{wk}:09:google:100.64.0.9", 1200)
+    rdb.set(f"witness_hour:{wk}:09:google:100.64.0.77", 99999)      # not a known client
+    page = client.get("/stats").get_data(as_text=True)
+    assert "Google (not gated): 10 min today, 30 this week" in page

@@ -62,6 +62,27 @@ DMs load through that host. It is the web host only: Instagram's DM realtime con
 (`edge-chat.`), its API host (`i.`) and every photo and video live on names the key may
 not vouch for, and the box passes them through unread.
 
+**Pending the rotation (PLAN.md, "Tetris, Vimeo, SoundCloud").** The next CA rotation takes
+the list from 97 to 103 names and the two paragraphs below describe that CA, not the one on
+the box today; this note and the counts above change together, once the live CA is confirmed.
+
+`tetr.io` will be decrypted whole, websocket included, so the box will also see its
+game-account login token. That is a low-value account (a handle and a replay history), and
+its payment host (`cdn.xsolla.net`) is not on the list and stays tunneled.
+
+**For two names the allowlist will be deliberately narrower than the constraints.**
+`vimeo.com` and `soundcloud.com` serve their pages on the bare domain, so the CA has to be
+permitted the bare name, and RFC 5280 makes that cover every subdomain. The proxy decrypts
+only exact hosts (`APEX_ONLY` / `APEX_PAGE_HOSTS` in `deploy/gen_allow_hosts.py`): the two
+apexes, `m.soundcloud.com`, and the two embed players, `player.vimeo.com` and
+`w.soundcloud.com`. The players are decrypted only so that one opened directly as a page
+(which plays the media) shows the gate; embedded on another site they are passed through
+unread and unbudgeted (`addon.TOP_LEVEL_ONLY_HOSTS`, keyed on `Sec-Fetch-Dest`; a request
+that sends no such header is treated as a page and gated). The native-app API hosts and
+SoundCloud's checkout stay tunneled and unread. A stolen key could still vouch for every
+subdomain, which costs nothing new, since they carry nothing the exact hosts do not.
+`tests/test_ca.py` pins that these two are the only exceptions.
+
 **But that protection lives in the client, not in the key**, and a client that does not
 check the list does not benefit from it. This is not hypothetical here. In September 2026
 the zombsroyale iOS app accepted a certificate for a domain deliberately left *off* the

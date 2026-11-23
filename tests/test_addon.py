@@ -529,7 +529,7 @@ def test_tls_clienthello_only_ever_widens():
         a.tls_clienthello(d)
         assert d.ignore_connection in (True, False)
         if d.ignore_connection:
-            assert addon.host_matches(sni, addon.BLOCKED_HOSTS), sni
+            assert addon.host_matches(sni, addon.BLOCKED_HOSTS + addon.WITNESS_HOSTS), sni
 
 
 def test_blocked_host_inside_the_window_is_left_to_fail_certificate_validation():
@@ -660,3 +660,310 @@ def test_4chan_is_blocked_across_its_domains():
         assert addon.blocked_now(h), h
     for h in ("not4chan.org", "4chan.org.evil.com"):
         assert not addon.blocked_now(h), h
+
+
+# --- the Google witness (PLAN.md): a stopwatch on www.google.com, never a decryption ------
+
+class _WHello(_Hello):
+    """A ClientHelloData with the real client attached, as the TLS layer hands it over."""
+    def __init__(self, sni, cid="c1", peer=("100.64.0.9", 5555)):
+        super().__init__(sni)
+        self.context = type("Ctx", (), {"client": type("Cl", (), {"id": cid, "peername": peer})()})()
+
+
+@pytest.fixture()
+def wit(rdb, monkeypatch):
+    """Fresh witness state on a fresh redis, and the accounting zone pinned to UTC."""
+    for d in (addon._WIT_OPEN, addon._WIT_IVALS, addon._WIT_PENDING):
+        d.clear()
+    addon._WIT_AT[0] = 0.0
+    monkeypatch.setattr(addon, "TAIL", 0.0)
+    rdb.set("tz_accounting", "UTC")
+    addon._zones_bust()
+    yield rdb
+    for d in (addon._WIT_OPEN, addon._WIT_IVALS, addon._WIT_PENDING):
+        d.clear()
+    addon._zones_bust()
+
+
+T0 = 1_800_000_000 - (1_800_000_000 % 3600)       # an exact UTC hour boundary
+
+
+def _wit_seconds(rdb):
+    return {k: float(rdb.get(k)) for k in rdb.scan_iter("witness_hour:*")}
+
+
+def test_witness_host_is_passed_through_unread(wit):
+    d = _WHello("www.google.com")
+    addon.BudgetAddon().tls_clienthello(d)
+    assert d.ignore_connection is True
+    assert addon._WIT_OPEN["c1"][0] == "100.64.0.9"
+
+
+@pytest.mark.parametrize("sni", ["accounts.google.com", "mail.google.com", "google.com",
+                                 "www.google.com.evil.io", "evilwww.google.com",
+                                 "news.google.com", "drive.google.com"])
+def test_only_www_google_com_is_a_witness(wit, sni):
+    """Bare google.com would catch accounts./mail./drive.; news.google.com is already
+    vouched-for and gated and must stay intercepted (the hook leaves it alone)."""
+    assert not addon.host_matches(sni, addon.WITNESS_HOSTS)
+    d = _WHello(sni)
+    addon.BudgetAddon().tls_clienthello(d)
+    assert d.ignore_connection is False
+    assert not addon._WIT_OPEN
+
+
+def test_a_failing_recorder_cannot_stop_the_passthrough(wit, monkeypatch):
+    """ignore_connection is set BEFORE recording, and recording has its own try: a bug in
+    the stopwatch must never turn into an intercepted (and so refused) Google."""
+    def boom(*a, **k):
+        raise RuntimeError("recorder broke")
+    monkeypatch.setattr(addon, "witness_open", boom)
+    before = int(wit.get("proxy_errors") or 0)
+    d = _WHello("www.google.com")
+    addon.BudgetAddon().tls_clienthello(d)
+    assert d.ignore_connection is True
+    assert int(wit.get("proxy_errors")) == before + 1, "the failure was swallowed uncounted"
+    # and a context that is missing entirely
+    d2 = _Hello("www.google.com")
+    addon.BudgetAddon().tls_clienthello(d2)
+    assert d2.ignore_connection is True
+
+
+def test_overlapping_connections_count_once(wit):
+    addon.witness_open("a", "1.1.1.1", T0)
+    addon.witness_open("b", "1.1.1.1", T0 + 60)
+    addon.witness_close("a", T0 + 300, now=T0 + 300)       # [0, 300]
+    addon.witness_close("b", T0 + 420, now=T0 + 420)       # [60, 420] -> union [0, 420]
+    addon.witness_flush(T0 + 500, force=True)
+    assert _wit_seconds(wit) == {f"witness_hour:{time.strftime('%Y-%m-%d', time.gmtime(T0))}"
+                                 f":{time.strftime('%H', time.gmtime(T0))}:google:1.1.1.1": 420.0}
+
+
+def test_flush_is_incremental_not_doubled(wit):
+    addon.witness_open("a", "1.1.1.1", T0)
+    addon.witness_close("a", T0 + 100, now=T0 + 100)
+    addon.witness_flush(T0 + 200, force=True)
+    addon.witness_flush(T0 + 300, force=True)              # nothing new: must not re-add
+    addon.witness_open("b", "1.1.1.1", T0 + 400)
+    addon.witness_close("b", T0 + 450, now=T0 + 450)
+    addon.witness_flush(T0 + 500, force=True)
+    assert list(_wit_seconds(wit).values()) == [150.0]
+
+
+def test_tail_is_subtracted_per_connection(wit, monkeypatch):
+    monkeypatch.setattr(addon, "TAIL", 30.0)
+    addon.witness_open("a", "1.1.1.1", T0)
+    addon.witness_close("a", T0 + 100, now=T0 + 100)
+    addon.witness_open("b", "1.1.1.1", T0 + 200)
+    addon.witness_close("b", T0 + 220, now=T0 + 220)       # shorter than TAIL: counts nothing
+    addon.witness_flush(T0 + 300, force=True)
+    assert list(_wit_seconds(wit).values()) == [70.0]
+
+
+def test_a_close_with_no_matching_open_is_ignored(wit):
+    addon.witness_close("never-opened", T0 + 50, now=T0 + 50)
+    addon.witness_flush(T0 + 100, force=True)
+    assert _wit_seconds(wit) == {} and not addon._WIT_IVALS
+
+
+def test_an_interval_is_split_at_the_hour_in_the_accounting_zone(wit):
+    """Pacific/Kiritimati is UTC+14: its local midnight is 10:00 UTC, so a connection that
+    straddles 10:00 UTC straddles the day too. A writer on the box's clock would book all
+    of it under one day -- the 2026-09-16 failure, for a new key."""
+    wit.set("tz_accounting", "Pacific/Kiritimati")
+    addon._zones_bust()
+    mid = 1_781_000_000 - (1_781_000_000 % 86400) + 10 * 3600       # 10:00 UTC on some day
+    addon.witness_open("a", "1.1.1.1", mid - 100)
+    addon.witness_close("a", mid + 200, now=mid + 200)
+    addon.witness_flush(mid + 300, force=True)
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    z = ZoneInfo("Pacific/Kiritimati")
+    before = datetime.fromtimestamp(mid - 1, z)
+    after = datetime.fromtimestamp(mid, z)
+    assert before.strftime("%Y-%m-%d") != after.strftime("%Y-%m-%d")
+    got = _wit_seconds(wit)
+    assert got == {
+        f"witness_hour:{before:%Y-%m-%d}:{before:%H}:google:1.1.1.1": 100.0,
+        f"witness_hour:{after:%Y-%m-%d}:{after:%H}:google:1.1.1.1": 200.0}
+
+
+def test_witness_keys_carry_a_400_day_ttl_and_nothing_else_is_written(wit):
+    wit.set("canary", "1")
+    addon.witness_open("a", "::ffff:100.64.0.9", T0)
+    addon.witness_close("a", T0 + 90, now=T0 + 90)
+    addon.witness_flush(T0 + 100, force=True)
+    keys = set(wit.scan_iter("*")) - {"tz_accounting"}
+    assert keys - {"canary"} == {k for k in keys if k.startswith("witness_hour:")} != set()
+    for k in keys - {"canary"}:
+        assert k.endswith(":google:100.64.0.9"), "the IPv4-mapped prefix was not normalised"
+        assert 399 * 86400 < wit.ttl(k) <= 400 * 86400
+
+
+def test_witness_flushes_at_most_once_a_minute(wit):
+    addon.witness_open("a", "1.1.1.1", T0)
+    addon.witness_close("a", T0 + 10, now=T0 + 100)
+    assert len(_wit_seconds(wit)) == 1
+    addon.witness_open("b", "1.1.1.1", T0 + 200)
+    addon.witness_close("b", T0 + 220, now=T0 + 130)          # 30 s after the last write
+    assert list(_wit_seconds(wit).values()) == [10.0], "wrote again inside a minute"
+    addon.witness_flush(T0 + 161)
+    assert list(_wit_seconds(wit).values()) == [30.0]
+
+
+def test_the_open_table_is_bounded_and_stale_opens_are_dropped(wit):
+    for i in range(addon.WITNESS_MAX_OPEN + 50):
+        addon.witness_open(f"c{i}", "1.1.1.1", T0 + i)
+    assert len(addon._WIT_OPEN) <= addon.WITNESS_MAX_OPEN
+    assert "c0" not in addon._WIT_OPEN and f"c{addon.WITNESS_MAX_OPEN + 49}" in addon._WIT_OPEN
+    addon.witness_open("fresh", "1.1.1.1", T0 + 3 * 3600)
+    assert set(addon._WIT_OPEN) == {"fresh"}, "opens older than 2 h survived"
+
+
+def test_a_redis_outage_loses_nothing_and_does_not_retry_every_close(wit, monkeypatch):
+    real = addon.r
+    class Down:
+        def pipeline(self):
+            raise ConnectionError("down")
+    monkeypatch.setattr(addon, "r", Down())
+    addon.witness_open("a", "1.1.1.1", T0)
+    addon.witness_close("a", T0 + 100, now=T0 + 100)
+    assert addon._WIT_AT[0] == T0 + 100, "a failed write must still advance the flush clock"
+    monkeypatch.setattr(addon, "r", real)
+    addon.witness_flush(T0 + 200)
+    assert list(_wit_seconds(real).values()) == [100.0]
+
+
+def test_client_disconnected_closes_the_interval_even_for_an_ignored_connection(wit):
+    a = addon.BudgetAddon()
+    a.tls_clienthello(_WHello("www.google.com", cid="x"))
+    client = type("Cl", (), {"id": "x", "timestamp_end": time.time() + 42})()
+    a.client_disconnected(client)
+    assert "x" not in addon._WIT_OPEN
+    client.timestamp_end = None                     # and a missing end must not raise
+    a.client_disconnected(client)
+
+
+def test_a_long_session_is_not_recounted_by_later_flushes(wit):
+    """The review's reproduction, pinned. One client's overlapping connections merge into
+    [0, 2.5 h]; an hour of ordinary closes afterwards must not add a second to it. The
+    first version re-counted the early hours on every flush once their bookkeeping aged
+    out: 9,000 s of use read 221,430 s."""
+    addon.witness_open("a", "1.1.1.1", T0)
+    addon.witness_open("b", "1.1.1.1", T0 + 3000)
+    addon.witness_close("a", T0 + 3600, now=T0 + 3600)
+    addon.witness_close("b", T0 + 9000, now=T0 + 9000)
+    for i in range(60):
+        t = T0 + 3 * 3600 + 60 * i + 60
+        addon.witness_open(f"x{i}", "1.1.1.1", t - 1)
+        addon.witness_close(f"x{i}", t - 0.5, now=t)
+    addon.witness_flush(T0 + 5 * 3600, force=True)
+    assert sum(_wit_seconds(wit).values()) == pytest.approx(9000 + 60 * 0.5)
+
+
+def test_a_long_open_connection_does_not_recount_an_older_neighbour(wit):
+    """Merged intervals are forgotten after 2 h -- but not while a connection that could
+    overlap them is still open, or its close would count that time a second time."""
+    addon.witness_open("long", "1.1.1.1", T0)                  # held open for 3 h
+    addon.witness_open("short", "1.1.1.1", T0 + 60)
+    addon.witness_open("mid", "1.1.1.1", T0 + 700)
+    addon.witness_close("short", T0 + 600, now=T0 + 600)        # [60, 600]
+    # 2.5 h in: [60, 600] is more than 2 h old, but "long" could still overlap it
+    addon.witness_close("mid", T0 + 2.5 * 3600, now=T0 + 2.5 * 3600)
+    addon.witness_close("long", T0 + 3 * 3600, now=T0 + 3 * 3600)
+    addon.witness_flush(T0 + 3 * 3600 + 10, force=True)
+    one = sum(v for k, v in _wit_seconds(wit).items() if k.endswith(":1.1.1.1"))
+    assert one == pytest.approx(3 * 3600)
+
+
+def test_the_tail_of_a_session_is_written_without_another_google_close(wit):
+    """Flushes used to happen only inside a Google close, so the last minute of a session
+    sat in memory until the next one -- tomorrow, or never if the proxy restarted. Any
+    client connection now flushes, and shutdown forces it."""
+    a = addon.BudgetAddon()
+    addon.witness_open("a", "1.1.1.1", T0)
+    addon.witness_close("a", T0 + 10, now=T0 + 10)             # written (first flush)
+    addon.witness_open("b", "1.1.1.1", T0 + 20)
+    addon.witness_close("b", T0 + 50, now=T0 + 50)             # held: inside the minute
+    assert list(_wit_seconds(wit).values()) == [10.0]
+    addon._WIT_AT[0] = time.time() - 61                       # a minute passes
+    a.client_connected(type("Cl", (), {"peername": ("100.64.0.5", 1)})())
+    assert list(_wit_seconds(wit).values()) == [40.0]
+    addon.witness_open("c", "1.1.1.1", T0 + 60)
+    addon.witness_close("c", T0 + 70, now=time.time())         # held again
+    a.done()
+    assert list(_wit_seconds(wit).values()) == [50.0]
+
+
+def _plain(url, method="GET"):
+    f = tflow.tflow()
+    f.request.method = method
+    f.request.url = url
+    return f
+
+
+def test_plain_http_google_is_answered_here_and_never_logged_with_its_query(wit):
+    f = _plain("http://www.google.com/search?q=private+question")
+    addon.BudgetAddon().requestheaders(f)
+    assert f.response is not None and f.response.status_code == 301
+    assert f.response.headers["Location"] == "https://www.google.com/search?q=private+question"
+    assert f.request.path == "/", "the query would reach mitmdump's request log"
+
+
+@pytest.mark.parametrize("url,method", [
+    ("https://www.google.com/search?q=x", "GET"),       # TLS: never parsed in practice
+    ("http://www.google.com:443", "CONNECT"),           # the regular proxy's tunnel request
+    ("http://accounts.google.com/", "GET"),
+    ("http://news.google.com/", "GET"),
+    ("http://www.google.com.evil.io/", "GET"),
+])
+def test_only_plain_http_www_google_com_is_answered(wit, url, method):
+    f = _plain(url, method)
+    path = f.request.path
+    addon.BudgetAddon().requestheaders(f)
+    assert f.response is None and f.request.path == path
+
+
+def test_audit_witness_silent_is_per_client(wit, tmp_path):
+    """Run the audit's witness block against db 15. The laptop's regular-proxy searches
+    must not mask a phone whose witness has gone quiet."""
+    import shutil, subprocess
+    from pathlib import Path
+    if not shutil.which("redis-cli"):
+        pytest.skip("needs redis-cli")
+    found = sorted((Path(__file__).resolve().parent.parent / "deploy").glob("*-audit.sh"))
+    assert len(found) == 1, f"expected one audit script, found {found}"
+    src = found[0].read_text()
+    a = src.index("# The Google witness (PLAN.md)")
+    b = src.index("# --- does the RUNNING BOX match what the repo claims?")
+    assert "note witness_silent" in src[a:b]
+    block = tmp_path / "block.sh"
+    block.write_text(src[a:b])
+    harness = ('set -u\nredis-cli() { command redis-cli -n 15 "$@"; }\n'
+               'dkey() { date -d "$1 days ago" +%F; }\n'
+               '_num() { local v="${1//[^0-9]/}"; echo "${v:-0}"; }\n'
+               'note() { echo "NOTE[$1]"; }\nsource "$1"\necho END\n')
+    def run():
+        out = subprocess.run(["bash", "-c", harness, "h", str(block)],
+                             capture_output=True, text=True)
+        assert out.stdout.strip().endswith("END"), out.stderr
+        return "NOTE[witness_silent]" in out.stdout
+    now = int(time.time())
+    day = lambda n: time.strftime("%Y-%m-%d", time.localtime(now - n * 86400))
+    wit.flushdb()
+    wit.hset("client_last_seen", mapping={"100.64.0.9": now, "100.64.0.20": now})
+    wit.set("witness_watch_since", now - 4 * 86400)
+    assert run(), "nothing recorded by anyone: the from-day-one case"
+    wit.set(f"witness_hour:{day(0)}:09:google:100.64.0.20", 5)      # laptop records today
+    assert not run(), "a client that never recorded is not judged while another does"
+    wit.set(f"witness_hour:{day(9)}:09:google:100.64.0.9", 5)       # phone used to record
+    assert run(), "the laptop masked the phone's dead witness"
+    wit.hset("client_last_seen", "100.64.0.9", now - 5 * 86400)
+    assert not run(), "a device away for days is not judged by its silence"
+    wit.hset("client_last_seen", "100.64.0.9", now)
+    wit.set(f"witness_hour:{day(1)}:21:google:100.64.0.9", 5)
+    assert not run()
+    wit.set("witness_watch_since", now - 3600)
+    wit.delete(f"witness_hour:{day(1)}:21:google:100.64.0.9")
+    assert not run(), "fired before the witness had watched for 3 days"

@@ -169,7 +169,7 @@ def test_every_addon_site_is_in_the_decrypt_allowlist():
 def test_the_ca_permits_exactly_one_instagram_name():
     names = [d for d in gen_allow_hosts.domains() if "instagram" in d]
     assert names == ["www.instagram.com"], names
-    assert len(gen_allow_hosts.domains()) == 97     # 96 -> 97 permitted names
+    assert len(gen_allow_hosts.domains()) == 103    # 97 -> 103 (Tetris x4, Vimeo, SoundCloud)
 
 
 def test_instagram_is_in_the_budget_and_the_shared_pool():

@@ -139,9 +139,14 @@ def test_the_constraints_and_the_decrypt_allowlist_come_from_one_list(ca):
     That asymmetry is now ALSO a feature, used once and on purpose. gen_allow_hosts.BLOCKED
     lists hosts intercepted precisely so they break -- a native app cannot be gated, so the
     only lever is on or off, and letting the client's own certificate validation refuse the
-    connection is a stronger block than anything the proxy could apply itself. The next test
-    pins that the divergence is exactly BLOCKED and nothing else, and the addon logs
-    "[BLOCK] <sni>" so it is no longer "no other signal".
+    connection is a stronger block than anything the proxy could apply itself. The addon
+    logs "[BLOCK] <sni>" so it is no longer "no other signal".
+
+    And a second time, for the opposite reason: gen_allow_hosts.WITNESS (www.google.com)
+    is intercept-attempted only so the addon sees its SNI and passes it through unread;
+    leaving it out of the constraints makes a failure of that hook break Google loudly
+    rather than decrypt it. The next test pins that the divergence is exactly BLOCKED +
+    WITNESS and nothing else.
 
     Asserted against the derivation rather than the file, so this cannot pass by both
     being wrong in the same way."""
@@ -166,34 +171,99 @@ def test_the_constraints_and_the_decrypt_allowlist_come_from_one_list(ca):
         f"only in allowlist: {sorted(set(gen_allow_hosts.domains()) - permitted)}")
 
 
+def _decrypt_regex(g):
+    """The --allow-hosts regex exactly as the generator emits it (single-$ form)."""
+    import re
+    return re.compile("|".join(g.host_pattern(h) for h in g.decrypt_hosts()))
+
+
 def test_only_deliberately_blocked_hosts_are_intercepted_without_being_vouched_for():
-    """--allow-hosts may exceed the CA's reach only for hosts listed as blocked.
+    """--allow-hosts may exceed the CA's reach only for hosts listed as blocked or witnessed.
 
     Intercepting a host the CA cannot vouch for breaks it -- which is the point for
     gen_allow_hosts.BLOCKED and a silent outage for anything else. Before that list
     existed the two sets were identical and any gap was a bug; now the gap is meaningful,
-    so it has to be exactly the blocklist rather than merely non-empty.
+    so it has to be exactly the blocklist plus the witness list rather than merely
+    non-empty.
+
+    "Vouched for" is judged the way a client judges it, by the RFC 5280 subtree rule
+    (a constraint covers its name and every subdomain), not by string equality: since
+    APEX_ONLY, --allow-hosts names m.soundcloud.com while the CA permits soundcloud.com.
 
     This is the test that would catch someone adding a gated site to --allow-hosts and
     forgetting the CA rotation: the site would break with a certificate error, look like a
     trust problem, and take an evening to trace.
     """
+    import addon
     import gen_allow_hosts as g
 
     vouched, intercepted = set(g.domains()), set(g.decrypt_hosts())
     assert vouched, "no vouched-for domains parsed; the comparison below would be vacuous"
-    assert vouched <= intercepted, (
-        f"the CA vouches for hosts the proxy never intercepts: "
-        f"{sorted(vouched - intercepted)}")
-    assert intercepted - vouched == set(g.BLOCKED), (
-        f"intercepted-but-unvouched should be exactly BLOCKED. "
-        f"unexplained: {sorted((intercepted - vouched) - set(g.BLOCKED))}; "
-        f"declared but absent: {sorted(set(g.BLOCKED) - (intercepted - vouched))}")
+
+    def covered(h):
+        # addon.host_matches IS the RFC 5280 subtree rule (name or any subdomain), and
+        # CLAUDE.md says hostnames are compared there and nowhere else.
+        return addon.host_matches(h, vouched)
+
+    rx = _decrypt_regex(g)
+    unintercepted = [d for d in vouched if not rx.search(d)]
+    assert not unintercepted, (
+        f"the CA vouches for hosts the proxy never intercepts: {sorted(unintercepted)}")
+    # WITNESS (www.google.com) is the second deliberate gap: intercept-attempted so the
+    # addon sees the SNI, then passed through unread. NOT vouched -- if the hook ever fails
+    # to ignore it, the CA's constraints make Google fail loudly instead of decrypting it.
+    expected = set(g.BLOCKED) | set(g.WITNESS)
+    unvouched = {h for h in intercepted if not covered(h)}
+    assert unvouched == expected, (
+        f"intercepted-but-unvouched should be exactly BLOCKED + WITNESS. "
+        f"unexplained: {sorted(unvouched - expected)}; "
+        f"declared but absent: {sorted(expected - unvouched)}")
+    assert not (set(g.WITNESS) & vouched), "a witness host is vouched for: it would be decrypted"
+    assert not any(covered(h) for h in g.WITNESS), (
+        "a witness host falls under a constraint's subtree: it would be decrypted")
+    assert set(g.WITNESS) == {"www.google.com"}, "WITNESS is exactly one host, never bare google.com"
+    assert not any(f"={h}" in g.name_constraints() for h in g.WITNESS), (
+        "a witness host is in the CA's name constraints")
     # A blocked host must never creep into the vouched set -- that would silently turn the
     # block off, because the CA could then issue a certificate the client accepts.
-    assert not (set(g.BLOCKED) & vouched), (
-        f"{sorted(set(g.BLOCKED) & vouched)} is both blocked and vouched for, "
+    assert not any(covered(h) for h in g.BLOCKED), (
+        f"{sorted(h for h in g.BLOCKED if covered(h))} is both blocked and vouched for, "
         f"which means it is not blocked at all")
+
+
+def test_the_only_vouched_names_whose_subdomains_are_not_intercepted_are_APEX_ONLY():
+    """The third deliberate gap, and the one in the other direction: the CA vouches for a
+    whole subtree (RFC 5280), --allow-hosts decrypts one exact host of it.
+
+    vimeo.com and soundcloud.com live on the apex, so the constraint has to be the apex --
+    but player.vimeo.com and w.soundcloud.com are EMBEDS on other sites and api*.* are the
+    native apps' hosts, so decrypting the subtree would gate every embedded video on the
+    web and break pinned apps. Every vouched name must admit its subdomains to the
+    allowlist EXCEPT those listed in APEX_ONLY; and each listed exception must still be an
+    exception (CLAUDE.md, rule 10: an exemption that exempts nothing is indistinguishable
+    from one that permits everything).
+    """
+    import addon
+    import gen_allow_hosts as g
+
+    rx = _decrypt_regex(g)
+    vouched = set(g.domains())
+    assert len(vouched) > 90, "domains() parsed to almost nothing; the loop below is vacuous"
+    exact_only = {d for d in vouched if not rx.search("zz-probe." + d)}
+    assert exact_only == set(g.APEX_ONLY), (
+        f"names whose subdomains are not decrypted: {sorted(exact_only)}; declared "
+        f"APEX_ONLY: {sorted(g.APEX_ONLY)}")
+    for d in g.APEX_ONLY:
+        assert d in vouched, f"{d} is APEX_ONLY but the CA does not vouch for it"
+        assert rx.search(d), f"{d} is APEX_ONLY but not even the apex is decrypted"
+        assert not rx.search("zz-probe." + d), f"{d} is declared APEX_ONLY but its subdomains are decrypted"
+    # Every page host that APEX_ONLY decrypts is the apex itself or under one, so the CA
+    # can actually sign for it.
+    for h in g.APEX_PAGE_HOSTS:
+        assert addon.host_matches(h, g.APEX_ONLY), (
+            f"{h} is in APEX_PAGE_HOSTS but under no APEX_ONLY name")
+    # And every APEX_ONLY name has at least its own apex as a page host.
+    assert set(g.APEX_ONLY) <= set(g.APEX_PAGE_HOSTS)
 
 
 def test_mitmproxy_uses_the_ca_we_generated(ca):

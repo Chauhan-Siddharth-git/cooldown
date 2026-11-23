@@ -20,7 +20,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from news_domains import NEWS_DOMAINS
 
 # Stable core matches — keep in sync with addon.py SITES (these rarely change).
-CORE = ["reddit.com", "youtube.com", "open.spotify.com", "puzzmo.com", "www.instagram.com"]
+CORE = ["reddit.com", "youtube.com", "open.spotify.com", "puzzmo.com", "www.instagram.com",
+        # Browser Tetris (budgeted in the puzzmo entry, "Games"). jstris is exactly that
+        # host and NEVER bare jezevec10.com: it is the author's personal domain, and an
+        # RFC 5280 DNS constraint covers every subdomain of the name it permits.
+        "freetetris.org", "tetris.com", "tetr.io", "jstris.jezevec10.com"]
 # www.instagram.com is deliberately the WEB-PAGE host only, for the reason DECLUTTER below
 # gives for Facebook, and here the reason is structural: an RFC 5280 DNS constraint covers
 # every subdomain of the name it permits, so permitting bare instagram.com would let this
@@ -49,23 +53,77 @@ EXTRA = ["mitm.it"]
 BLOCKED = ["zombsroyale.io", "4chan.org", "4channel.org", "4cdn.org"]
 
 
-def domains():
-    """Every host this box is willing to decrypt AND vouch for.
+# Hosts the box decrypts-nothing-of but WATCHES: --allow-hosts makes the TLS layer run so
+# addon.tls_clienthello sees the SNI, and it then sets ignore_connection on the spot, so
+# the bytes pass through unread. Measurement only (PLAN.md, "Google witness").
+#
+# Like BLOCKED these are in --allow-hosts and NOT in the CA's name constraints, and for a
+# stronger reason: if the hook ever fails to set ignore_connection, mitmproxy mints a leaf
+# the CA is forbidden to sign and the client refuses it -- Google breaks LOUDLY instead of
+# being decrypted quietly. Never add one to domains(): `.google.com` session cookies ride
+# on every request to it. EXACTLY www.google.com, never bare google.com.
+WITNESS = ["www.google.com"]
 
-    The one derivation two different consumers read: the --allow-hosts regex, and the CA's
-    name constraints. BLOCKED is the single deliberate exception -- see decrypt_hosts().
+
+# Sites whose page lives on the APEX (vimeo.com, soundcloud.com; www. just 301s to it), so
+# the CA constraint has to be the apex -- and RFC 5280 makes that cover every subdomain.
+# That is fine for the *constraint* (a stolen key reaching api.vimeo.com costs nothing new)
+# and NOT fine for *decryption* of the whole subtree: player.vimeo.com and w.soundcloud.com
+# are EMBEDS on other sites (gate every request and every embedded video on the web joins
+# the budget), api.vimeo.com / api-v2. / api-mobile.soundcloud.com are native-app API hosts (a pinned
+# app breaks; an unpinned one is decrypted for nothing), checkout.soundcloud.com is payment.
+# So --allow-hosts gets EXACT-host patterns only: the apex plus the named page hosts below.
+# (The two embed players are named there too, gated top-level only -- see APEX_PAGE_HOSTS.)
+# These are never decrypted-then-ignored (IGNORED_HOSTS); they are never decrypted at all.
+APEX_ONLY = ["vimeo.com", "soundcloud.com"]
+# The exact hosts --allow-hosts decrypts for the apex-only sites. Each must be the apex
+# itself or a host under one of APEX_ONLY (tests/test_ca.py pins that).
+#
+# player.vimeo.com and w.soundcloud.com are the EMBED players, decrypted only so that one
+# opened as a top-level page (a direct player URL plays the media at zero budget if it is
+# tunneled) can be gated. addon.TOP_LEVEL_ONLY_HOSTS makes the proxy pass every non-document
+# request to them through untouched, so embeds on other sites stay free. The api hosts and
+# checkout stay tunneled.
+APEX_PAGE_HOSTS = ["vimeo.com", "soundcloud.com", "m.soundcloud.com",
+                   "player.vimeo.com", "w.soundcloud.com"]
+
+
+def domains():
+    """Every name the CA is permitted to vouch for.
+
+    The one derivation the CA's name constraints read, and (apart from the exceptions
+    below) the one --allow-hosts is built from. Three deliberate exceptions, each pinned
+    by tests/test_ca.py: BLOCKED and WITNESS are intercepted but not vouched for (see
+    decrypt_hosts()); APEX_ONLY is vouched for in full but intercepted only at the exact
+    hosts in APEX_PAGE_HOSTS.
     """
-    return CORE + NEWS_DOMAINS + DECLUTTER + EXTRA
+    return CORE + NEWS_DOMAINS + DECLUTTER + EXTRA + APEX_ONLY
 
 
 def decrypt_hosts():
-    """What --allow-hosts covers: everything we vouch for, plus what we intercept to break."""
-    return domains() + BLOCKED
+    """Every host --allow-hosts names: what we vouch for (the apex-only sites contribute
+    their exact page hosts, APEX_PAGE_HOSTS, instead of the apex's whole subtree), plus what
+    we intercept to break (BLOCKED), plus what we only watch (WITNESS -- passed through
+    unread by the addon). host_pattern() says how each one is matched."""
+    return ([d for d in domains() if d not in APEX_ONLY] + APEX_PAGE_HOSTS
+            + BLOCKED + WITNESS)
 
 
 def pattern(domain):
     esc = domain.replace(".", "[.]")
     return f"^(.+[.])?{esc}([:][0-9]+)?$"
+
+
+def exact_pattern(host):
+    """Like pattern() but WITHOUT the subdomain prefix: matches this host and no other."""
+    esc = host.replace(".", "[.]")
+    return f"^{esc}([:][0-9]+)?$"
+
+
+def host_pattern(host):
+    """The regex for one decrypt_hosts() entry: exact for the apex-only page hosts, the
+    usual subdomain-admitting form for everything else."""
+    return exact_pattern(host) if host in APEX_PAGE_HOSTS else pattern(host)
 
 
 def name_constraints():
@@ -107,7 +165,7 @@ def name_constraints():
       is the one that matters and it is untouched -- a stolen key still cannot produce a
       certificate for your bank.
 
-    Emitted as a config SECTION rather than one long value: there are ~97 domains and a
+    Emitted as a config SECTION rather than one long value: there are ~103 domains and a
     single line is both unreadable and close to openssl's comfort with long values.
     """
     out = ["nameConstraints=critical,@cooldown_nc", "", "[cooldown_nc]"]
@@ -122,7 +180,7 @@ def main():
     if "--name-constraints" in sys.argv:
         print(name_constraints())
         return
-    regex = "|".join(pattern(d) for d in decrypt_hosts())
+    regex = "|".join(host_pattern(h) for h in decrypt_hosts())
     # systemd needs a literal $ written as $$ in ExecStart; --plain skips that.
     print(regex if "--plain" in sys.argv else regex.replace("$", "$$"))
 

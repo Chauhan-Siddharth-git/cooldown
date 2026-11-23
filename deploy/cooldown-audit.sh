@@ -352,6 +352,47 @@ hb3="$(sum_hours usage_hour 3)"; sh3="$(count_hours shadow_hour 3)"
 [ "$hb3" -lt 900 ] || [ "$sh3" -gt 0 ] || \
     note shadow_silent "the passive meter wrote no hourly bucket in 3 days while the heartbeat charged $(( hb3 / 60 )) min -- the dead-man's switch has no second clock"
 
+# The Google witness (PLAN.md): a stopwatch on www.google.com that works only while QUIC is
+# blocked and www.google.com is in --allow-hosts. If either quietly stops being true it
+# writes nothing, and "no witness seconds" looks exactly like "no Google use".
+#
+# PER CLIENT, because the two failure modes are per path: the QUIC block is on the
+# transparent path (the phone), while the laptop's regular proxy carries Google as a TCP
+# CONNECT whatever happens to UDP/443. Summed across clients, the laptop's searches kept
+# this quiet while the phone's witness was dead -- the one case it exists for.
+#
+# A client is checked when it has been through the box in the last day (client_last_seen)
+# and the witness has been watching for 3+ days (stamped here on first run -- this script
+# ships with the feature). It fires for a client that HAS recorded at some point and has
+# not in 3 days, and -- the from-day-one case -- when no client has recorded anything in
+# 3 days at all. Not covered: a client that never recorded while another one does; the
+# audit cannot tell a phone from a laptop, and a device that never uses Google is normal.
+# The keys carry the address; the finding text does not, for the reason send_alert() gives.
+redis-cli --raw SET witness_watch_since "$(date +%s)" NX >/dev/null 2>&1
+wsince="$(_num "$(redis-cli --raw GET witness_watch_since 2>/dev/null)")"
+now_s="$(date +%s)"
+wit_hours_for() { local t=0 i; for i in 0 1 2; do t=$(( t + $(redis-cli --raw --scan --pattern "witness_hour:$(dkey "$i"):*:google:$1" 2>/dev/null | wc -l) )); done; echo "$t"; }
+if [ "$wsince" -gt 0 ] && [ $(( now_s - wsince )) -ge $(( 3 * 86400 )) ]; then
+    wit_any=0; wit_dead=0; wit_fresh=0
+    while read -r ip seen; do
+        [ -n "$ip" ] || continue
+        seen="$(_num "${seen%%.*}")"
+        [ "$seen" -gt $(( now_s - 86400 )) ] || continue
+        wit_fresh=1
+        n="$(wit_hours_for "$ip")"
+        if [ "$n" -gt 0 ]; then wit_any=1; continue; fi
+        # Has this client EVER recorded? Output, not exit status: `grep | head` takes its
+        # status from head (CLAUDE.md), so count the lines instead.
+        ever="$(redis-cli --raw --scan --pattern "witness_hour:*:google:$ip" 2>/dev/null | head -1 | wc -l)"
+        [ "$ever" -gt 0 ] && wit_dead=1
+    done < <(redis-cli --raw HGETALL client_last_seen 2>/dev/null | paste - -)
+    if [ "$wit_dead" -eq 1 ]; then
+        note witness_silent "a device that used to record Google time has used the box for 3 days with none -- QUIC unblocked (UDP/443), or --allow-hosts regenerated without WITNESS?"
+    elif [ "$wit_fresh" -eq 1 ] && [ "$wit_any" -eq 0 ]; then
+        note witness_silent "devices have used the box but the Google witness wrote nothing in 3 days -- QUIC unblocked (UDP/443), or --allow-hosts regenerated without WITNESS?"
+    fi
+fi
+
 # --- does the RUNNING BOX match what the repo claims? ------------------------------
 # The category this file was missing. Every check above asks "is the box in a safe
 # state"; these ask "is the box the thing we think we deployed". That is a different

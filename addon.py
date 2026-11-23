@@ -25,12 +25,24 @@ from news_domains import NEWS_DOMAINS
 # app.py — same site names, since all Redis state is keyed by them.
 SITES = {
     "reddit":  {"match": ["reddit.com"]},
-    "youtube": {"match": ["youtube.com"]},
+    # Vimeo rides the youtube entry (the chart's six-colour ceiling forbids a site of its
+    # own; the key stays "youtube" because Redis history is keyed by it). Its page is on the
+    # APEX, but only vimeo.com itself is decrypted (gen_allow_hosts.APEX_ONLY): player.vimeo.com
+    # is every embedded video on the web, api.vimeo.com is the native app.
+    "youtube": {"match": ["youtube.com", "vimeo.com"]},
     # Spotify WEB PLAYER only (open.spotify.com). Narrow on purpose: the api/auth/
     # streaming hosts (api.spotify.com, spclient…, *.scdn.co) are left untouched so
     # playback + login keep working; the gate lands on the open.spotify.com page.
-    "spotify": {"match": ["open.spotify.com"]},
-    "puzzmo":  {"match": ["puzzmo.com"]},
+    # SoundCloud merges in here ("Music"); same apex-only decryption as Vimeo, so
+    # w./api-v2./api-mobile./checkout.soundcloud.com stay tunneled. Nothing in this entry
+    # is site-specific code, so the merge needs no branching.
+    "spotify": {"match": ["open.spotify.com", "soundcloud.com"]},
+    # Puzzmo plus browser Tetris ("Games"), budgeted not blocked. jstris is exactly that
+    # host: never bare jezevec10.com (the author's personal domain).
+    # stream_non_html: only HTML is ever injected into, and game bundles and audio on the
+    # Tetris hosts are large -- don't hold them whole in the Pi's memory (as Instagram).
+    "puzzmo":  {"match": ["puzzmo.com", "freetetris.org", "tetris.com", "tetr.io",
+                          "jstris.jezevec10.com"], "stream_non_html": True},
     # News category — the whole NEWS_DOMAINS list gates to one shared-bucket "news"
     # site. Gets the plain heartbeat (charges time); no YouTube declutter / SW-kill.
     "news":    {"match": NEWS_DOMAINS},
@@ -55,6 +67,43 @@ IGNORED_HOSTS = [
     # them through untouched — only the www/apex page should get the gate.
     "api.puzzmo.com", "cdn.puzzmo.com",
 ]
+
+# Hosts that are decrypted ONLY so a player page opened as a TOP-LEVEL document can be
+# gated, and are otherwise exempt exactly like IGNORED_HOSTS. player.vimeo.com and
+# w.soundcloud.com are the embed players: embedded on someone else's page they must stay
+# free (no gate, no injection, no buffering, and no shadow_note -- an embed on an ungated
+# site would feed the passive meter with no heartbeat to match and false-trip the
+# dead-man's switch), but the same URL typed into the address bar plays the media, so
+# there it has to be budgeted. They are exact hosts in gen_allow_hosts.APEX_PAGE_HOSTS.
+TOP_LEVEL_ONLY_HOSTS = ["player.vimeo.com", "w.soundcloud.com"]
+
+
+def passes_untouched(host, flow):
+    """Is this request exempt from gating, metering and injection altogether?
+
+    IGNORED_HOSTS always; TOP_LEVEL_ONLY_HOSTS unless it is a top-level document. The
+    closed direction on a missing Sec-Fetch-Dest: a client that sends none (old webview,
+    a script) counts as top-level and is gated, so omitting the header never buys a free
+    player. Only an affirmative "iframe" / "empty" / "script"... exempts.
+    """
+    if host_matches(host, IGNORED_HOSTS):
+        return True
+    if host_matches(host, TOP_LEVEL_ONLY_HOSTS):
+        dest = flow.request.headers.get("Sec-Fetch-Dest", "")
+        return bool(dest) and dest != "document"
+    return False
+
+
+def is_same_origin_frame(flow):
+    """A frame whose parent is this same gated origin: the parent page already carries
+    the heartbeat, so the frame's own document needs none. Both signals are required, and
+    a missing header on either is NOT a frame (inject anyway). A CROSS-site frame is not
+    exempted either: youtube.com/embed/<id> on some other page is a viewing the parent
+    does not meter, so it must keep its own heartbeat."""
+    h = flow.request.headers
+    return (h.get("Sec-Fetch-Dest", "") in ("iframe", "frame")
+            and h.get("Sec-Fetch-Site", "") == "same-origin")
+
 
 # Timeouts, because these calls run on mitmproxy's event loop. Without them a Redis
 # that is reachable but wedged (swapping, blocked on an AOF rewrite) hangs the proxy
@@ -1101,6 +1150,154 @@ def note_client(addr, now):
             _CLIENT_SEEN_AT[0] = now
 
 
+# --- the Google witness: time on www.google.com, measured without reading it ------------
+# PLAN.md, "Google witness". The time moved to Google's AI answers, all on one host that
+# is in no list. This is a STOPWATCH for that one host and nothing else: no decryption (so
+# no `.google.com` cookies ever reach the box), no path, no query, no other hostname, and
+# nothing is charged, gated or blocked. It writes only witness_hour:* keys.
+#
+# How: www.google.com is in --allow-hosts (deploy/gen_allow_hosts.WITNESS), which makes
+# the TLS layer run, so tls_clienthello sees the SNI; the hook then sets
+# ignore_connection and the bytes pass through unread. We note when that connection
+# opened, and when mitmproxy reports the client gone (client_disconnected, where
+# client.timestamp_end is set -- verified in 11.0.2 and 12.2.1: it fires for ignored
+# connections too, because it belongs to the client handler, not to any layer).
+#
+# DEPENDS ON QUIC BEING BLOCKED. the redirect script (deploy/*-redirect.sh) rejects UDP/443, which is the only
+# reason Safari talks to Google over TCP where this can see a ClientHello. Unblock QUIC
+# and this quietly goes to zero; the audit's witness_silent finding is what notices.
+#
+# A connection's open time is an upper bound on use (Safari keeps idle connections open),
+# so TAIL -- the idle time to subtract at the end of each connection -- is set by the
+# owner's calibration runs. It starts at 0 on purpose: do not guess it.
+WITNESS_HOSTS = ["www.google.com"]    # EXACTLY this host; see gen_allow_hosts.WITNESS
+TAIL = 0.0                            # seconds of idle to subtract; calibration sets it
+WITNESS_FLUSH = 60.0                  # write at most once a minute (the hot path, F12)
+WITNESS_MAX_OPEN = 512                # a leak of never-closed connections stays bounded
+WITNESS_KEEP = 2 * 3600               # opens / merged intervals older than this are dropped
+WITNESS_TTL = 400 * 86400             # same as usage:
+_WIT_OPEN = {}                        # client.id -> (client address, epoch it opened)
+_WIT_IVALS = {}                       # client address -> sorted disjoint [start, end]
+_WIT_PENDING = {}                     # (day, hh, addr) -> seconds not yet in Redis
+_WIT_AT = [0.0]                       # when a flush was last attempted
+
+
+def _witness_buckets(s, e):
+    """Split [s, e] at local hour boundaries in the ACCOUNTING zone (it is a book, not a
+    curfew): yields ((day, hh), seconds)."""
+    t = s
+    while t < e:
+        lt = local_acct(t)
+        nxt = min(e, t + 3600 - (lt.tm_min * 60 + lt.tm_sec))
+        if nxt <= t:
+            nxt = min(e, t + 1)            # a zone oddity must never loop forever
+        yield (time.strftime("%Y-%m-%d", lt), time.strftime("%H", lt)), nxt - t
+        t = nxt
+
+
+def _witness_uncovered(ivals, s, e):
+    """The parts of [s, e] not already inside the sorted disjoint `ivals`."""
+    cur = s
+    for a, b in ivals:
+        if b <= cur:
+            continue
+        if a >= e:
+            break
+        if a > cur:
+            yield cur, min(a, e)
+        cur = max(cur, b)
+        if cur >= e:
+            return
+    if cur < e:
+        yield cur, e
+
+
+def _witness_merge(ivals, s, e):
+    out, placed = [], False
+    for a, b in ivals:
+        if b < s:
+            out.append([a, b])
+        elif a > e:
+            if not placed:
+                out.append([s, e])
+                placed = True
+            out.append([a, b])
+        else:
+            s, e = min(s, a), max(e, b)
+    if not placed:
+        out.append([s, e])
+    return out
+
+
+def witness_open(cid, addr, now):
+    if not cid or not addr:
+        return
+    if addr.startswith("::ffff:"):
+        addr = addr[7:]
+    # Insertion order is open order, so stale entries are always at the front.
+    while _WIT_OPEN and now - next(iter(_WIT_OPEN.values()))[1] > WITNESS_KEEP:
+        del _WIT_OPEN[next(iter(_WIT_OPEN))]
+    while len(_WIT_OPEN) >= WITNESS_MAX_OPEN:
+        del _WIT_OPEN[next(iter(_WIT_OPEN))]       # oldest insertion first
+    _WIT_OPEN[cid] = (addr, now)
+
+
+def witness_close(cid, end, now=None):
+    """Close one connection's interval. A close with no matching open is ignored.
+
+    Only the seconds NOT already covered by this client's other connections are counted,
+    and they are counted HERE, once, into _WIT_PENDING. The merged intervals exist only
+    to answer "already covered?", so pruning them can never re-count anything. (The first
+    version recomputed every hour's total from the intervals and diffed it against what
+    had been written; its two prune rules disagreed for intervals over an hour, and 2.5 h
+    of use read as 61 h an hour later.)
+    """
+    opened = _WIT_OPEN.pop(cid, None)
+    if not opened:
+        return
+    now = now if now is not None else time.time()
+    addr, start = opened
+    stop = (end if end else now) - TAIL
+    if stop > start:
+        ivals = _WIT_IVALS.get(addr, [])
+        for a, b in _witness_uncovered(ivals, start, stop):
+            for (day, hh), secs in _witness_buckets(a, b):
+                k = (day, hh, addr)
+                _WIT_PENDING[k] = _WIT_PENDING.get(k, 0.0) + secs
+        ivals = _witness_merge(ivals, start, stop)
+        # Forget an interval only once no connection still open could overlap it, or a
+        # long-lived connection would re-count time an older one already covered.
+        horizon = now - WITNESS_KEEP
+        if _WIT_OPEN:
+            horizon = min(horizon, next(iter(_WIT_OPEN.values()))[1])
+        _WIT_IVALS[addr] = [iv for iv in ivals if iv[1] >= horizon]
+    witness_flush(now)
+
+
+def witness_flush(now, force=False):
+    """Write what is pending. Called on every close, on every client connect (so the
+    tail of a session does not wait for the next Google connection), and at shutdown;
+    rate-limited to once a minute unless forced."""
+    if not force and now - _WIT_AT[0] < WITNESS_FLUSH:
+        return
+    # Advance the clock even if Redis is down: redis-py's retries make a failed call cost
+    # seconds, and this runs on the proxy's hottest path. Pending is kept on failure, so
+    # the next minute's flush carries the same seconds.
+    _WIT_AT[0] = now
+    if not _WIT_PENDING:
+        return
+    todo = dict(_WIT_PENDING)
+    def write():
+        pipe = r.pipeline()
+        for (day, hh, addr), secs in todo.items():
+            k = f"witness_hour:{day}:{hh}:google:{addr}"
+            pipe.incrbyfloat(k, secs)
+            pipe.expire(k, WITNESS_TTL)
+        pipe.execute()
+    if _try_redis(write, "failed") != "failed":
+        for k in todo:
+            _WIT_PENDING.pop(k, None)
+
 class BudgetAddon:
     def tls_clienthello(self, data):
         """Decide, from the SNI alone, whether to let this connection past unread.
@@ -1111,11 +1308,24 @@ class BudgetAddon:
         Only ever WIDENS what passes through. Setting ignore_connection lets traffic by
         untouched; leaving it alone falls back to mitmproxy's own --allow-hosts decision.
         There is no code path here that intercepts something it otherwise would not, which
-        is the property to preserve if this list ever grows.
+        is the property to preserve if this list ever grows. (WITNESS_HOSTS widen too: they
+        are ignored on the spot, and only counted.)
         """
         try:
             sni = data.client_hello.sni or ""
             if not sni:
+                return
+            if host_matches(sni, WITNESS_HOSTS):
+                # FIRST, before anything that could raise. If this line is not reached the
+                # connection is intercepted, the CA's name constraints forbid the leaf it
+                # mints, and Safari refuses it: Google breaks LOUDLY rather than being
+                # decrypted quietly. Recording is a separate try so it can never undo this.
+                data.ignore_connection = True
+                try:
+                    c = data.context.client
+                    witness_open(c.id, (c.peername or ("",))[0], time.time())
+                except Exception as e:
+                    _note_error("witness_open", e)
                 return
             low = sni.lower()
             if any(w in low for w in WATCH_SNI):
@@ -1145,12 +1355,52 @@ class BudgetAddon:
             # Never let a decoration on the policy break the proxy for everything else.
             _note_error("tls_clienthello", e)
 
+    def client_disconnected(self, client):
+        """Close the Google witness interval for this connection -- see witness_close()."""
+        try:
+            witness_close(client.id, client.timestamp_end)
+        except Exception as e:
+            _note_error("client_disconnected", e)
+
     def client_connected(self, client):
         """Record that a device's traffic reached the box -- see note_client()."""
         try:
             note_client((client.peername or ("",))[0], time.time())
         except Exception as e:
             _note_error("client_connected", e)
+        try:
+            witness_flush(time.time())   # cheap no-op inside the minute
+        except Exception as e:
+            _note_error("witness_flush", e)
+
+    def done(self):
+        """Shutdown (deploy.sh code restarts the proxy): write what the witness holds."""
+        try:
+            witness_flush(time.time(), force=True)
+        except Exception as e:
+            _note_error("witness_flush", e)
+
+    def requestheaders(self, flow: http.HTTPFlow):
+        """Plain-HTTP www.google.com: answer it here, never forward it.
+
+        Putting www.google.com in --allow-hosts (so tls_clienthello can see its SNI) also
+        means mitmproxy PARSES unencrypted requests to it instead of tunnelling them, and
+        mitmdump prints every parsed request line to the journal -- a search URL, query
+        and all. So: a 301 to the https URL (which the witness then passes through
+        unread), the request never leaves the box with its cookies, and the path is
+        blanked before the flow is logged. HTTPS never reaches this hook: it is ignored
+        at the ClientHello. CONNECT is the regular proxy's tunnel request, not content.
+        """
+        try:
+            req_ = flow.request
+            if (req_.scheme == "http" and req_.method != "CONNECT"
+                    and host_matches(req_.pretty_host, WITNESS_HOSTS)):
+                loc = "https://" + req_.pretty_host + req_.path
+                req_.path = "/"
+                flow.response = http.Response.make(
+                    301, b"", {"Location": loc, "Cache-Control": "no-store"})
+        except Exception as e:
+            _note_error("requestheaders", e)
 
     def running(self):
         """Mark where this proxy's error count started.
@@ -1294,7 +1544,7 @@ class BudgetAddon:
         # site_for_host matches them. Their responses were therefore buffered
         # (stream = False), CSP-amended and script-injected despite being listed as
         # exempt. F18 fixed how this list MATCHES; this is where it is asked.
-        if host_matches(host, IGNORED_HOSTS):
+        if passes_untouched(host, flow):
             return
         site = site_for_host(host)
         if site:
@@ -1448,7 +1698,7 @@ class BudgetAddon:
                 flow.response = http.Response.make(500, b"Budget server error")
             return
 
-        if host_matches(host, IGNORED_HOSTS):
+        if passes_untouched(host, flow):
             return
 
         site = site_for_host(host)
@@ -1583,7 +1833,7 @@ class BudgetAddon:
         # foreground time is charged), OR the frosted "tap to reveal" overlay into
         # Facebook (no budget — decrypted for injection only).
         host = flow.request.pretty_host
-        if host_matches(host, IGNORED_HOSTS):
+        if passes_untouched(host, flow):
             return                      # exempt: never inject into assets or APIs
         site = site_for_host(host)
         ov = None if site else overlay_for_host(host)
@@ -1600,6 +1850,8 @@ class BudgetAddon:
             return
         if flow.metadata.get("cooldown_synth"):
             return                      # our own gate / block page, not the site's
+        if site and is_same_origin_frame(flow):
+            return                      # parent is this site and already carries the heartbeat
         try:
             body = flow.response.get_text(strict=False)
         except Exception as e:
@@ -1640,7 +1892,9 @@ class BudgetAddon:
             # missed charge.
             if site in ("youtube", "reddit", "instagram"):
                 injection += SW_KILL
-            if site == "youtube":
+            # Keyed on the HOST, not the site: the youtube entry also holds Vimeo, which
+            # must not receive YouTube's selectors. SW_KILL above stays per-entry.
+            if site == "youtube" and host_matches(host, ["youtube.com"]):
                 injection += YOUTUBE_DECLUTTER
             if site == "instagram":
                 injection += INSTAGRAM_DECLUTTER

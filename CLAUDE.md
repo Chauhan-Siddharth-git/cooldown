@@ -60,6 +60,18 @@ usually need checking against both.
   upstream certificate's SAN list into the leaf it mints, and a multi-domain cert (YouTube
   ships 66 SANs) puts names outside the permitted subtrees, so the chain is rejected —
   presenting as "this device doesn't trust the CA" on every device at once (F37).
+  **If the site's page lives on the bare domain** (`vimeo.com`, `soundcloud.com`), it goes
+  in `gen_allow_hosts.APEX_ONLY`, not `CORE`, and its page hosts are listed exactly in
+  `APEX_PAGE_HOSTS`. An RFC 5280 constraint on the apex covers every subdomain, so naming
+  it in `CORE` would also decrypt the site's embeds on other sites, its native-app API
+  hosts and its checkout. With `APEX_ONLY`, `--allow-hosts` is deliberately *narrower*
+  than the constraints for those names. `tests/test_ca.py` pins that `APEX_ONLY` is the
+  only such exception. A host that is an embed elsewhere but also a full player when
+  opened directly (`player.vimeo.com`) belongs in `APEX_PAGE_HOSTS` **and**
+  `addon.TOP_LEVEL_ONLY_HOSTS`: gated as a top-level document, passed untouched as a frame.
+  A merged entry (one `SITES` key covering several sites, forced by the chart's six-colour
+  ceiling) also needs the extra hosts in `app.SITES[...]["also"/"also_exact"]`, or Enter
+  and the back link send you to the entry's `home` site instead of the one you were on.
 
 ## The shadow meter: read out 2026-08-10, still running
 
