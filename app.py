@@ -9,6 +9,7 @@ import subprocess
 import hashlib
 import ipaddress
 import json
+import math
 import re
 import random
 import redis
@@ -411,6 +412,12 @@ REFILL_FULL_SECONDS = 60 * 60
 # waiting gives back nothing, so you can't wait a minute and sip another scroll;
 # genuinely stepping away for a while still recovers time. Anti-binge lever.
 REGEN_DELAY = 15 * 60
+# Entering needs at least this much on the clock. Without it Enter came back the instant
+# refill began, with a few seconds left: an Enter that dies almost at once and teaches
+# nothing. DAYTIME only, and only at entry -- a live session is never cut short by it,
+# and night / wind-down keep their own rules. One predicate, can_enter_now(), so the gate
+# and /enter cannot disagree about it.
+MIN_ENTRY_SECONDS = 60
 
 # Night mode (soft bedtime curfew). During [NIGHT_START_HOUR, NIGHT_END_HOUR) local
 # time the shared bucket is capped small (NIGHT_BUDGET_SECONDS) AND refill is OFF — so
@@ -833,6 +840,13 @@ BUDGET_PAGE = """
             font-size:64px;font-weight:700;letter-spacing:-2px;line-height:1;margin:2px 0 0;
             color:var(--accent);font-variant-numeric:tabular-nums;
         }
+        /* The refill bar on a "used up" gate: one wait in two phases (grace, then trickle),
+           a tick at the seam. Seconds only, drawn by the countdown's own script below. */
+        .cdlabel{font-size:12.5px;font-weight:600;color:var(--muted);margin:0 0 6px;letter-spacing:.02em}
+        .rbar{position:relative;height:7px;border-radius:4px;background:rgba(255,255,255,.12);margin:16px auto 0;
+              max-width:260px;overflow:hidden}
+        .rbar i{display:block;height:100%;width:0;background:var(--accent);border-radius:4px}
+        .rbar b{position:absolute;top:0;bottom:0;width:2px;background:#fff;opacity:.75}
         h1{font-size:19px;font-weight:600;margin:16px 0 0;letter-spacing:-.2px}
         p{color:var(--muted);font-size:14.5px;line-height:1.55;margin:10px auto 0;max-width:30ch}
         .actions{margin-top:28px;display:flex;flex-direction:column;gap:10px}
@@ -925,7 +939,8 @@ BUDGET_PAGE = """
     <div class="stack">
     <div class="card {{ mood }}{% if scene_js %} win{% endif %}">
         <div class="kicker"><span class="dot"></span>{% if theme_emoji %}{{ theme_emoji }} {% endif %}{{ overline }}</div>
-        {% if countdown %}<div id="cd" class="big" data-secs="{{ countdown }}">·</div>
+        {% if countdown %}{% if refill %}<div class="cdlabel">{{ refill.label }}</div>{% endif %}<div id="cd" class="big" data-secs="{{ countdown }}">·</div>
+        {% if refill %}<div id="rb" class="rbar" aria-hidden="true" data-total="{{ refill.total }}" data-elapsed="{{ refill.elapsed }}" data-tick="{{ refill.tick }}"><i></i><b></b></div>{% endif %}
         {% elif headline %}<div class="big">{{ headline }}</div>{% endif %}
         {% if title %}<h1>{{ title }}</h1>{% endif %}
         <p>{{ message }}</p>
@@ -1026,8 +1041,17 @@ BUDGET_PAGE = """
         var deadline=Date.now()+parseInt(el.dataset.secs,10)*1000;
         function fmt(n){var h=Math.floor(n/3600),m=Math.floor(n%3600/60),x=n%60,p=function(v){return String(v).padStart(2,"0")};
             return h?h+":"+p(m)+":"+p(x):m+":"+p(x);}
+        // The refill bar (a "used up" gate) rides this same tick rather than a second
+        // timer: elapsed/total are seconds handed over by the server, anchored here to the
+        // moment the page loaded.
+        var rb=document.getElementById("rb"), t0=Date.now(), fill=null;
+        if(rb){ fill=rb.firstElementChild;
+            var total=parseInt(rb.dataset.total,10)||1;
+            rb.lastElementChild.style.left=Math.min(100,100*parseInt(rb.dataset.tick,10)/total)+"%"; }
+        function bar(){ var e=parseInt(rb.dataset.elapsed,10)+(Date.now()-t0)/1000;
+            fill.style.width=Math.max(0,Math.min(100,100*e/total))+"%"; }
         function tick(){ var s=Math.round((deadline-Date.now())/1000);
-            if(s<=0){location.reload();return;} el.textContent=fmt(s); }
+            if(s<=0){location.reload();return;} el.textContent=fmt(s); if(rb) bar(); }
         tick(); setInterval(tick,1000);
         // Recompute immediately on return, don't wait for the next (throttled) tick.
         document.addEventListener("visibilitychange",function(){ if(!document.hidden) tick(); });
@@ -1491,12 +1515,20 @@ def pool_max_budget(p):
     # amount the refill restores over REFILL_FULL_SECONDS.
     return max(SITES[s]["budget_seconds"] for s in pool_sites(p))
 
-def pool_has_active_session(p):
+def active_pool_sites(p):
+    """Labels of the pool's sites that have a live session right now. The one definition of
+    "a session is live": pool_has_active_session() (and so apply_refill's skip, the
+    heartbeat baseline and /enter) and the refill bar's "paused" state both read it."""
+    out = []
     for s in pool_sites(p):
         token = r.get(f"active_token:{s}")
         if token and r.get(f"session:{token}") == "active":
-            return True
-    return False
+            out.append(SITES[s]["label"])
+    return out
+
+
+def pool_has_active_session(p):
+    return bool(active_pool_sites(p))
 
 # The set of names we will accept. A closed set, checked before the value is used for
 # anything -- same rule as the endpoint allowlist: browser-supplied strings are compared
@@ -1717,6 +1749,126 @@ def get_remaining_budget(site):
         return max(0, NIGHT_BUDGET_SECONDS - night_spent(p))
     return max(0, effective_cap(site) - get_spent(site))
 
+def can_enter_now(site):
+    """May a NEW session start on `site` right now? The one predicate behind both the
+    gate's "Spent" branch and /enter's guard.
+
+    Daytime wants MIN_ENTRY_SECONDS on the clock; night and wind-down keep their old rule
+    (anything above zero), because refill is off at night and the wind-down cap is already
+    shrinking under you. A live session never asks this: the minimum applies at entry.
+
+    No `now` parameter, on purpose: get_remaining_budget() reads the real clock (through
+    phase() and apply_refill), so a pinned `now` here could only ever pin half the answer.
+    """
+    remaining = get_remaining_budget(site)
+    if phase() == "day":
+        return remaining >= MIN_ENTRY_SECONDS
+    return remaining > 0
+
+
+def refill_eta(site, now):
+    """When will Enter come back for `site`? Pure: reads the state apply_refill() reads,
+    writes nothing, and takes `now` so tests can pin it.
+
+    Returns {"state": ...} plus numbers that are ALL seconds from now (or from the last
+    heartbeat), never absolute times: the phone's clock and the Pi's differ.
+
+      ready      already enterable (nothing to wait for)
+      paused     a session is live in the pool, so refill is not running at all
+      grace      nothing has refilled yet; refill starts in `grace_in`
+      trickle    refilling; Enter comes back in `enter_in`
+      not_today  nothing comes back before night mode starts (see below)
+
+    The maths mirrors apply_refill() exactly: credit accrues from
+    start = max(last_heartbeat + REGEN_DELAY, refilled_through) at the pool rate, so
+    enter_at = max(now, start + need/rate) with
+    need = spent - (budget - MIN_ENTRY_SECONDS). `spent` is the POOL's, so time spent on
+    another site after this one ran out lengthens the wait, correctly.
+
+    An ETA that lands in wind-down is NOT "done for today". From wind-down start the gate
+    takes its other branch, where Enter needs only remaining > 0 (no minimum) and refill
+    keeps running while the cap ramps down -- slower than refill, with today's numbers -- so
+    Enter usually comes back early in wind-down. That moment is found by
+    _winddown_enter_at() and the countdown runs to it. Only when even that misses night
+    start is the answer "not_today".
+    """
+    p = pool(site)
+    live = active_pool_sites(p)
+    if live:
+        return {"state": "paused", "others": live}
+    spent = float(r.get(f"spent:{p}") or 0)
+    raw = r.get(f"last_heartbeat:{p}")
+    last = float(raw) if raw else now
+    grace_end = last + REGEN_DELAY
+    cursor = r.get(f"refilled_through:{p}")
+    start = max(grace_end, float(cursor)) if cursor else grace_end
+    rate = pool_max_budget(p) / REFILL_FULL_SECONDS
+
+    # Wind-down begins WINDDOWN_SECONDS before NIGHT_START_HOUR, on the policy clock
+    # (a bedtime decision), not the books'. `into` is how far past that start we are;
+    # under WINDDOWN_SECONDS means we are IN wind-down, where the day rule (the minimum,
+    # the fixed cap) no longer applies and only the wind-down answer means anything.
+    lt = local_policy(now)
+    cur = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+    into = (cur - (NIGHT_START_HOUR * 3600 - WINDDOWN_SECONDS)) % 86400
+    if into < WINDDOWN_SECONDS:
+        # A daytime cooldown left standing into wind-down stops apply_refill() (it skips
+        # while cooldown:{p} exists), and the wind-down gate never clears it. No refill,
+        # so a rate of 0: only a cap that is already above spent can open the gate.
+        wd_rate = 0.0 if r.get(f"cooldown:{p}") else rate
+        enter_at = _winddown_enter_at(site, spent, start, wd_rate, now - into, now)
+    else:
+        need = spent - (SITES[site]["budget_seconds"] - MIN_ENTRY_SECONDS)
+        if need <= 0:
+            return {"state": "ready", "enter_in": 0, "grace_in": 0, "total": 0,
+                    "elapsed": 0, "tick": 0}
+        enter_at = max(now, start + need / rate)
+        until_winddown = 86400 - into
+        if enter_at - now >= until_winddown:
+            enter_at = _winddown_enter_at(site, spent, start, rate, now + until_winddown, now)
+    if enter_at is None:
+        return {"state": "not_today"}
+    return {
+        "state": "grace" if now < grace_end else "trickle",
+        "enter_in": math.ceil(enter_at - now),
+        "grace_in": math.ceil(max(0.0, grace_end - now)),
+        "total": math.ceil(enter_at - last),
+        "elapsed": int(max(0.0, now - last)),
+        "tick": int(REGEN_DELAY),
+    }
+
+
+def _winddown_enter_at(site, spent, start, rate, wd_start, now):
+    """The first moment in wind-down at which the wind-down gate offers Enter, or None if
+    it never does before night mode. Pure, and every argument is an absolute timestamp or
+    a rate, all from refill_eta().
+
+    In wind-down, Enter needs f(t) = cap(t) - spent(t) > 0, where
+      cap(t)   = NIGHT_BUDGET_SECONDS + (budget - NIGHT_BUDGET_SECONDS) * (wd_end - t) / W
+                 (effective_cap()'s linear ramp, W = WINDDOWN_SECONDS), and
+      spent(t) = spent - rate * max(0, t - start)  (apply_refill(), which runs in wind-down).
+    Both are linear, so f is: falling (cap only) until `start`, then sloped by
+    rate - ramp. One check and one division, no search.
+    """
+    budget = SITES[site]["budget_seconds"]
+    wd_end = wd_start + WINDDOWN_SECONDS
+    ramp = (budget - NIGHT_BUDGET_SECONDS) / WINDDOWN_SECONDS
+
+    def f(t):
+        cap = NIGHT_BUDGET_SECONDS + ramp * (wd_end - t)
+        return cap - max(0.0, spent - rate * max(0.0, t - start))
+
+    t0 = max(now, wd_start)
+    if f(t0) > 0:
+        return t0 + 1                       # one second inside, so the reload lands open
+    t1 = max(t0, start)                     # f only falls before refill starts
+    slope = rate - ramp
+    if slope <= 0:
+        return None
+    t = t1 - f(t1) / slope + 1
+    return t if t < wd_end else None
+
+
 def get_cooldown_remaining(site):
     p = pool(site)
     cooldown_start = r.get(f"cooldown:{p}")
@@ -1836,6 +1988,15 @@ GATE_LINES = {
         "You've used your {label} share of the bucket.{steer} It trickles back if you step away.",
         "That's your {label} allowance.{steer} Walk away for a while and some comes back.",
         "{label} is done for the moment.{steer} The bucket refills slowly, not on demand.",
+    ],
+    # The two "used up" gates that cannot show a countdown. They carry no steer of their
+    # own: {steer} is filled in by the caller with what they need ("Video & Music", or the
+    # "Still time on ..." sentence).
+    "spent_paused": [
+        "Refill waits until you leave {steer}. Using any site in this pool restarts the wait.",
+    ],
+    "spent_late": [
+        "Not enough comes back for {label} before night mode, even with wind-down's refill.{steer}",
     ],
     "cooldown": [
         "That was your session. It reopens when the timer hits zero.",
@@ -2289,7 +2450,7 @@ def scene_js():
 def render_gate(site, label, *, overline, message, title="", mood="wait",
                 can_enter=False, button_text="", headline="",
                 countdown=0, refresh=0, next_url="",
-                show_reflect=False, reflect_q=""):
+                show_reflect=False, reflect_q="", refill=None):
     # One template, many states. `overline` is the uppercase kicker; `countdown` (secs)
     # renders a live ticking timer that reloads at zero; `headline` renders a big static
     # time; `mood` picks the accent colour (go/wait/sleep). `next_url`, when set, makes
@@ -2297,7 +2458,7 @@ def render_gate(site, label, *, overline, message, title="", mood="wait",
     return render_page(BUDGET_PAGE, pass_line=_try(pass_line, PASS_LINES[0]),
         site=site, label=label, overline=overline, title=title, message=message, mood=mood,
         can_enter=can_enter, button_text=button_text, headline=headline,
-        countdown=int(countdown),
+        countdown=int(countdown), refill=refill,
         refresh=refresh, next_url=next_url, at=_try(lambda: _gate_host(site), ""),
         show_reflect=show_reflect, reflect_q=reflect_q,
         regret_json=_try(regret_pairs, ""),
@@ -2332,6 +2493,20 @@ def budget_page():
                 message=gate_line("night", label=label, end=NIGHT_END_HOUR))
         # wind-down
         if remaining <= 0:
+            # Refill keeps running in wind-down and outpaces the shrinking cap, so Enter can
+            # come back before night mode. When it will, count down to that (the daytime
+            # gate's countdown hands over to this one at the wind-down boundary, and must
+            # not turn into "back at 11pm" halfway through). Otherwise: night mode.
+            eta = _try(lambda: refill_eta(site, time.time()), None) or {}
+            if eta.get("state") in ("grace", "trickle"):
+                grace = eta["state"] == "grace"
+                return render_gate(site, label, overline=f"{label} · Winding down", mood="wait",
+                    countdown=eta["grace_in"] if grace else eta["enter_in"],
+                    refill={"label": "Refill starts in" if grace else "Enter in",
+                            "total": eta["total"], "elapsed": eta["elapsed"],
+                            "tick": eta["tick"]},
+                    title="Paused for now", refresh=15,
+                    message=gate_line("spent", label=label, steer=""))
             return render_gate(site, label, overline=f"{label} · Winding down", mood="wait",
                 countdown=secs_until_hour(NIGHT_START_HOUR),
                 title="Paused for now",
@@ -2370,15 +2545,37 @@ def budget_page():
             countdown=get_cooldown_remaining(site),
             title="Whole bucket spent", message=msg)
 
-    # This site's slice used up, but the bucket still has time for a bigger-cap site.
-    if remaining <= 0:
+    # This site's slice used up (or under MIN_ENTRY_SECONDS, which counts as used up),
+    # but the bucket still has time for a bigger-cap site.
+    if not can_enter_now(site):
         others = [SITES[s]["label"] for s in pool_sites(p)
-                  if s != site and get_remaining_budget(s) > 0]
+                  if s != site and can_enter_now(s)]
         steer = f" Still time on {' & '.join(others)}." if others else ""
+        if remaining > 0:
+            steer += " Under a minute left counts as used up."
+        spent_kw = dict(title=f"{label} is done for now", button_text=f"{label} used up",
+                        refresh=15)
+        eta = _try(lambda: refill_eta(site, time.time()), None) or {}
+        state = eta.get("state")
+        if state == "paused":
+            who = " & ".join(eta["others"])
+            return render_gate(site, label, overline=f"{label} · Spent", mood="wait",
+                message=gate_line("spent_paused", label=label, steer=who), **spent_kw)
+        if state == "not_today":
+            return render_gate(site, label, overline=f"{label} · Spent", mood="wait",
+                message=gate_line("spent_late", label=label, steer=steer), **spent_kw)
+        if state in ("grace", "trickle"):
+            # One wait, two phases: the number counts to whichever comes next (refill
+            # starting, then Enter), and the bar spans the whole thing with a tick at the
+            # seam. Everything is seconds from now -- never a clock time.
+            grace = state == "grace"
+            return render_gate(site, label, overline=f"{label} · Spent", mood="wait",
+                countdown=eta["grace_in"] if grace else eta["enter_in"],
+                refill={"label": "Refill starts in" if grace else "Enter in",
+                        "total": eta["total"], "elapsed": eta["elapsed"], "tick": eta["tick"]},
+                message=gate_line("spent", label=label, steer=steer), **spent_kw)
         return render_gate(site, label, overline=f"{label} · Spent", mood="wait",
-            title=f"{label} is done for now", button_text=f"{label} used up",
-            refresh=15,
-            message=gate_line("spent", label=label, steer=steer))
+            message=gate_line("spent", label=label, steer=steer), **spent_kw)
 
     # Enter.
     show_reflect, reflect_q = reflect_decision()
@@ -2397,10 +2594,9 @@ def reflect():
 @app.route('/enter', methods=['POST'])
 def enter():
     site = resolve_site(request.args.get("site"))
-    remaining = get_remaining_budget(site)
     cooldown = get_cooldown_remaining(site)
 
-    if remaining <= 0 or cooldown > 0 or get_soft_cd_remaining(site) > 0:
+    if not can_enter_now(site) or cooldown > 0 or get_soft_cd_remaining(site) > 0:
         return redirect(f'/budget?site={site}')
 
     trigger = request.form.get("trigger", "")
