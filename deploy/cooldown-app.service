@@ -1,9 +1,9 @@
 [Unit]
 Description=Budget proxy Flask app
-# tailscaled too: the app adds the tailscale0 address as a second listener so the
-# dashboard is reachable from your phone. It waits for the interface at startup and
-# falls back to loopback-only, so this ordering is an optimisation, not a dependency —
-# the gate itself never needs the tailnet.
+# tailscaled too: the app serves the dashboard on the tailscale0 address as well, so it
+# is reachable from your phone. A background thread binds that listener whenever the
+# address appears, and keeps trying, so this ordering is an optimisation, not a
+# dependency — the gate itself never needs the tailnet.
 After=network.target redis-server.service tailscaled.service
 Wants=tailscaled.service
 # Wants=, NOT Requires=. Requires= propagates a STOP: `systemctl stop redis-server` took

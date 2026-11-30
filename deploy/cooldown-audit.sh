@@ -118,6 +118,23 @@ listeners="$(ss -tlnH 2>/dev/null | awk '{print $4}' | sed 's/.*://' | sort -un 
 fw_rules="$(iptables -S INPUT 2>/dev/null | grep -c 'multiport\|tailscale0')"
 [ "$fw_rules" -gt 0 ] || note fw_not_loaded "no interface-scoped INPUT rules found -- the firewall is not loaded"
 
+# The dashboard's tailnet listener. The app retries until it binds, so this should never
+# fire. It is checked because the gate works without it, so nothing else would say: on
+# 2026-11-29 the box looked healthy from everywhere except the dashboard itself. An
+# address with no listener also covers the tailnet address changing under a running app.
+#
+# Looked at twice. The app can take up to 10s to bind after tailscale0 gets its address,
+# and a timer catching up after the boot-time clock jump can land in that gap. The address
+# is read again too, and only a failing box pays for the wait.
+tailnet_unserved() {
+    local ts_ip
+    ts_ip="$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk 'NR==1 {sub("/.*", "", $4); print $4}')"
+    [ -n "$ts_ip" ] && ! ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qxF "$ts_ip:5000"
+}
+if tailnet_unserved && { sleep 15; tailnet_unserved; }; then
+    note dashboard_tailnet "dashboard not listening on the tailnet"
+fi
+
 # Exposure depends on the POLICY, not just on which ports a rule names. Under the old
 # default-ACCEPT this was "any wildcard listener nobody wrote a rule for"; the moment the
 # policy became DROP that inverted -- an unnamed port is now blocked, not open. Verified

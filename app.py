@@ -17,6 +17,7 @@ import redis
 from redis.retry import Retry
 from redis.backoff import ExponentialWithJitterBackoff
 import secrets
+import socket
 import threading
 import time
 import traceback
@@ -221,6 +222,7 @@ def _harden(resp):
 # ---------------------------------------------------------------------------
 MONITOR_PORT = int(os.environ.get("COOLDOWN_MONITOR_PORT", "5000"))
 TAILNET_IFACE = os.environ.get("COOLDOWN_TAILNET_IFACE", "tailscale0")
+TAILNET_BOUND = None        # the tailnet address a listener is serving right now, or None
 
 def _iface_ipv4(name):
     """The interface's IPv4 address, or None. ioctl rather than a subprocess so this
@@ -240,14 +242,109 @@ def _iface_ipv4(name):
         s.close()
 
 def monitor_origin(ip=None):
-    """The absolute base URL the gate should link to for the dashboard, or "" if the
-    box has no tailnet address (in which case the gate omits the links rather than
-    pointing at something unreachable)."""
+    """The absolute base URL the gate should link to for the dashboard, or "" if no
+    tailnet listener is serving (in which case the gate omits the links rather than
+    pointing at something unreachable). An interface having an address is not enough:
+    only TAILNET_BOUND says somebody is listening on it."""
     override = os.environ.get("COOLDOWN_MONITOR_ORIGIN")
     if override:
         return override.rstrip("/")
-    ip = ip or _iface_ipv4(TAILNET_IFACE)
+    ip = ip or TAILNET_BOUND
     return f"http://{ip}:{MONITOR_PORT}" if ip else ""
+
+def _publish_monitor_origin():
+    """Tell addon.py where to redirect the old /budget/* dashboard URLs, instead of
+    just 404ing someone's bookmark. "" while there is nowhere to send them, which also
+    clears whatever the previous process left behind."""
+    _try(lambda: r.set("monitor_origin", monitor_origin()))
+
+def _tailnet_server(listen, create_server, socket_factory=socket.socket):
+    """A second waitress server on one tailnet address, for the dashboard.
+
+    The socket is bound HERE, not by waitress. waitress 3.0.2 starts its worker threads
+    and registers a trigger pipe before it binds, and cleans up neither if the bind
+    fails, so letting it bind would leak them on every retry.
+    """
+    host, port = listen.rsplit(":", 1)
+    if ipaddress.IPv4Address(host).is_unspecified:      # "" raises here too
+        raise ValueError(f"refusing to bind the dashboard to every interface: {listen!r}")
+    sock = socket_factory(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, int(port)))
+        sock.listen()               # so a listen() failure also precedes waitress
+        return create_server(app, sockets=[sock], threads=6)
+    except BaseException:
+        sock.close()
+        raise
+
+def _tailnet_close(server):
+    """Release what a finished tailnet server still holds, since run() releases neither
+    the sockets nor the threads. Without this the rebind gets "address in use". Workers
+    first, since they use the trigger. close() closes the listening socket AND waitress's
+    trigger pipe, so the pipe needs no call of its own.
+    """
+    _try(server.task_dispatcher.shutdown)
+    _try(server.close)
+
+def _tailnet_listener_loop(iface_ipv4, make_server, sleep, stop):
+    """Body of the cooldown-tailnet thread: wait for the tailnet address, serve the
+    dashboard on it, and start over if that ever fails or ends. There is no deadline.
+    On a new network tailscale0 can take far longer to come up than any startup wait
+    worth blocking on, and giving up once means no dashboard until a manual restart.
+
+    Everything is injected so the tests need no sockets and no real time.
+    """
+    global TAILNET_BOUND
+    waited = 0          # seconds slept since the dashboard was last up, for the log line
+    polling = 0         # seconds of the current round of polling, which sets its rate
+    while not stop.is_set():
+        ip = iface_ipv4(TAILNET_IFACE)
+        if not ip:
+            delay = 1 if polling < 60 else 10
+            sleep(delay)
+            polling += delay
+            waited += delay
+            continue
+        try:
+            server = make_server(listen=f"{ip}:{MONITOR_PORT}")
+        except Exception as exc:            # not only OSError: this thread must not die
+            _note_error(exc)
+            sleep(10)
+            waited += 10
+            polling = 0
+            continue
+        TAILNET_BOUND = ip                  # only now: something is listening
+        _publish_monitor_origin()
+        print(f"[MONITOR] dashboard on http://{ip}:{MONITOR_PORT} "
+              f"({TAILNET_IFACE}, after {waited}s)")
+        # No "address changed" log: this thread is inside run() for as long as the
+        # bind lasts, so it cannot poll. The audit's dashboard_tailnet finding covers
+        # it -- the new address has no listener on it.
+        try:
+            server.run()
+        except Exception as exc:
+            _note_error(exc)
+        finally:
+            TAILNET_BOUND = None
+            _publish_monitor_origin()
+            _tailnet_close(server)
+        sleep(10)
+        waited = 10
+        polling = 0
+
+def _start_tailnet_listener(create_server):
+    """Start the cooldown-tailnet thread and return it, or None when COOLDOWN_LISTEN
+    has taken over the choice of listeners."""
+    if os.environ.get("COOLDOWN_LISTEN"):
+        return None
+    thread = threading.Thread(
+        target=_tailnet_listener_loop,
+        args=(_iface_ipv4, lambda listen: _tailnet_server(listen, create_server),
+              time.sleep, threading.Event()),
+        daemon=True, name="cooldown-tailnet")
+    thread.start()
+    return thread
 
 # Per-site config. Add a site here and the proxy + budget logic pick it up.
 #
@@ -4448,6 +4545,10 @@ FINDINGS = {
         "An old exception in the audit no longer applies.",
         "Housekeeping, not a problem. A file the audit used to excuse is no longer modified.",
         "Remove it from KNOWN_MODIFIED in the audit script."),
+    "dashboard_tailnet": ("health",
+        "The dashboard can't be reached over Tailscale.",
+        "The gate still works, but this page and the other dashboard pages won't load from your phone or laptop.",
+        "On the Pi: sudo systemctl restart cooldown-app"),
     # --- watchers: the things that watch the Pi for you ---
     "deadman_never": ("watchers",
         "The dead-man's switch has never run.",
@@ -6341,6 +6442,7 @@ if __name__ == '__main__':
     # Production WSGI server (waitress) instead of the Werkzeug dev server: more
     # robust for 24/7 operation, no dev-server warning.
     from waitress import serve
+    from waitress.server import create_server
 
     # Close a reset the cron job missed while the box was off. Deliberately here and not
     # at module scope: this DELETES budget state, and `import app` happens in tests, in
@@ -6351,34 +6453,18 @@ if __name__ == '__main__':
         print(f"[RESET] catch-up failed: {e}")
 
     # Loopback is the critical listener — the addon reaches the gate there, so the
-    # gate must never depend on the tailnet being up. The tailnet address is added as
-    # a SECOND listener purely so the dashboard is reachable from your phone.
+    # gate must never depend on the tailnet being up, or wait for it. The dashboard's
+    # tailnet listener is a SECOND server in a background thread (cooldown-tailnet),
+    # which keeps trying for as long as the process lives. Until it has bound, the gate
+    # works and its page simply omits the dashboard links.
     #
-    # tailscaled may still be coming up when this starts, so wait briefly for the
-    # interface to get an address. If it never does we serve loopback only: the gate
-    # keeps working and the gate page simply omits the dashboard links.
     # COOLDOWN_LISTEN overrides the whole calculation, for environments with no
     # tailscale0 to find. In Docker that's "0.0.0.0:5000" — safe there only because the
     # compose file publishes it as 127.0.0.1:5000:5000, so the container boundary plays
     # the part the firewall plays on the Pi. Don't set it on a bare host.
     override = os.environ.get("COOLDOWN_LISTEN")
-    ts_ip = None
-    if not override:
-        for _ in range(20):
-            ts_ip = _iface_ipv4(TAILNET_IFACE)
-            if ts_ip:
-                break
-            time.sleep(1)
-
-    listen = [override] if override else [f"127.0.0.1:{MONITOR_PORT}"]
     if override:
         print(f"[MONITOR] listening on {override} (COOLDOWN_LISTEN)")
-    elif ts_ip:
-        listen.append(f"{ts_ip}:{MONITOR_PORT}")
-        print(f"[MONITOR] dashboard on http://{ts_ip}:{MONITOR_PORT} ({TAILNET_IFACE})")
-    else:
-        print(f"[MONITOR] no address on {TAILNET_IFACE} — loopback only; "
-              f"the gate works, the dashboard links are hidden")
 
     # Anniversary anchor. Backfilled from the oldest day of usage history so an existing
     # box gets its real first day rather than the day this shipped.
@@ -6391,8 +6477,12 @@ if __name__ == '__main__':
         print(f"[THEME] first run recorded as {r.get('first_run')}")
     _try(_seed_first_run)
 
-    # Publish the origin so addon.py can redirect the old /budget/* dashboard URLs to
-    # wherever the pages actually live, instead of just 404ing someone's bookmark.
-    _try(lambda: r.set("monitor_origin", monitor_origin(ts_ip)))
+    # Before the thread starts, so this write can never overwrite the one it makes.
+    _publish_monitor_origin()
+    _start_tailnet_listener(create_server)
 
-    serve(app, listen=" ".join(listen), threads=12)
+    # More than the default 4 threads: starving the injected heartbeat silently stops
+    # time being charged. These 12 serve only loopback, which is the gate and the
+    # heartbeat (what the addon uses). The tailnet server has its own 6 for the
+    # dashboard, so a dashboard left open and polling cannot starve the heartbeat.
+    serve(app, listen=override or f"127.0.0.1:{MONITOR_PORT}", threads=12)
