@@ -1,42 +1,92 @@
 #!/bin/bash
-# Redirect phone web traffic (via Tailscale exit node) into mitmproxy, and block
-# QUIC so clients fall back to interceptable TCP. IPv4 + IPv6.
+# Redirect phone web traffic (via Tailscale exit node) into mitmproxy, and refuse
+# what the proxy cannot carry: QUIC, so clients fall back to interceptable TCP, and
+# destinations this network has no route to. IPv4 + IPv6.
 #
-# QUIC blocking is done in TWO places on purpose:
-#   1. filter/FORWARD REJECT  — sends icmp-port-unreachable so the client drops
-#      QUIC and falls back to TCP *fast*. BUT Tailscale owns the filter/FORWARD
-#      chain: its `ts-forward` MARK+ACCEPT runs first and, whenever tailscaled
-#      (re)starts or reconfigures (e.g. exit-node toggle), it reinserts itself at
-#      the top and demotes anything below it. A rule demoted below ts-forward's
-#      ACCEPT never fires. So this layer is best-effort/fast-path only.
-#   2. mangle/FORWARD DROP    — the durable guarantee. Tailscale does NOT manage
-#      the mangle table, so a rule here can't be reordered out of the way. mangle
-#      FORWARD is traversed before filter FORWARD, so this reliably kills QUIC
-#      even after Tailscale rewrites its filter rules. Slightly slower fallback
-#      than REJECT (client waits for timeout), but it always fires.
-# See: the "YouTube not gating over QUIC" incident — the filter rule had been
-# silently demoted below ts-forward, so QUIC sailed through and YouTube bypassed
-# the proxy entirely.
+# QUIC is blocked in TWO places on purpose:
+#   1. `inet cooldown` chain quic   -- an nftables REJECT at prerouting priority -165,
+#      first of everything here. The client is told at once (port unreachable) and falls
+#      back to TCP. The table is ours: Tailscale only manages ip/ip6 filter|nat|mangle, so
+#      its restarts cannot reorder or remove it. It runs AHEAD of chain unroutable on
+#      purpose: on a network with no IPv6, v6 QUIC would otherwise get unroutable's generic
+#      "no route" instead, and a client is free to treat that as soft and wait it out.
+#   2. mangle/FORWARD DROP (-150)   -- the backstop. If the table is missing, QUIC is
+#      still blocked, only slowly (the client waits for a timeout). Tailscale does not
+#      manage the mangle table either.
+# There used to be a filter/FORWARD REJECT, meant as the fast path. It never ran: mangle
+# FORWARD is traversed before filter FORWARD, so the DROP swallowed every packet first
+# (measured 2026-11-30: the DROP counting, the REJECT at 0 on line 1 of the chain).
+# Browsers race TCP alongside QUIC and hid it; Meta's apps buffered. It is still deleted
+# here so a box that carries it is cleaned up.
+# The reason for any block at all: the "YouTube not gating over QUIC" incident -- a lone
+# filter rule had been demoted below Tailscale's ts-forward ACCEPT, so QUIC sailed
+# through and YouTube bypassed the proxy entirely.
+#
+# UNROUTABLE destinations (chain unroutable, prerouting -160, before the nat REDIRECT).
+# A Tailscale exit node always offers ::/0, so on a network with no IPv6 the phone still
+# opens v6 connections. Redirected into mitmproxy they are accepted, fail upstream and are
+# hung up on, which an app reads as a server closing a connection: it never retries over
+# v4. Refused at the SYN, it falls back at once. `fib daddr oif missing` asks the routing
+# table, so nothing needs re-running when the network changes. `ct state new`: only a
+# connection's FIRST packet is asked. Without it, a route that vanishes for two seconds (a
+# DHCP renewal, a router reboot) would reset every established flow mid-stream, the ones
+# mitmproxy holds included, where before they simply retransmitted and carried on.
+#
+# THE `type local accept` LINE IS A SURVIVAL REQUIREMENT. The fib lookup also answers
+# "missing" for the box's OWN addresses. Without the exemption above them, the two
+# rejects refuse everything the tailnet sends to this box -- SSH, the dashboard, the
+# proxy ports -- and port 22 is tailnet-only, so that is a locked box on every boot.
+# (Found 2026-11-30 by loading the table in throwaway network namespaces; `nft -c` passes
+# either way, because it checks syntax and kernel support, not what the rules match.)
+#
+# Both chains only ever refuse. If the table disappears, traffic is slower, never ungated.
+# nftables.service must stay DISABLED: its /etc/nftables.conf begins `flush ruleset`,
+# which would wipe Tailscale's rules and every rule made here.
 IF=tailscale0
 r4(){ iptables  -t nat -C PREROUTING -i "$IF" -p tcp --dport "$1" -j REDIRECT --to-ports 8080 2>/dev/null || iptables  -t nat -A PREROUTING -i "$IF" -p tcp --dport "$1" -j REDIRECT --to-ports 8080; }
 r6(){ ip6tables -t nat -C PREROUTING -i "$IF" -p tcp --dport "$1" -j REDIRECT --to-ports 8080 2>/dev/null || ip6tables -t nat -A PREROUTING -i "$IF" -p tcp --dport "$1" -j REDIRECT --to-ports 8080; }
 d4(){ iptables  -t nat -D PREROUTING -i "$IF" -p tcp --dport "$1" -j REDIRECT --to-ports 8080 2>/dev/null || true; }
 d6(){ ip6tables -t nat -D PREROUTING -i "$IF" -p tcp --dport "$1" -j REDIRECT --to-ports 8080 2>/dev/null || true; }
-# filter REJECT: force it to the TOP of FORWARD every time. Delete any existing
-# copies first (they may be stranded below ts-forward), then insert at line 1.
-# Don't use `-C` to guard — it matches regardless of position and would let a
-# demoted, dead rule masquerade as "already installed".
+# Delete-then-define in ONE transaction: safe to re-run, and there is no moment without
+# the table. The bare `table ... {}` line makes the delete succeed on a first run.
+# Absolute path: pi's interactive PATH has no /usr/sbin, and this must not depend on the
+# caller's.
+nft_up(){ /usr/sbin/nft -f - <<EOF
+table inet cooldown {}
+delete table inet cooldown
+table inet cooldown {
+  chain unroutable {
+    type filter hook prerouting priority -160;
+    iifname "$IF" fib daddr type local accept
+    iifname "$IF" ct state new meta l4proto tcp fib daddr oif missing counter reject with tcp reset
+    iifname "$IF" ct state new fib daddr oif missing counter reject with icmpx no-route
+  }
+  chain quic {
+    type filter hook prerouting priority -165;
+    iifname "$IF" udp dport 443 counter reject
+  }
+}
+EOF
+}
+# The two `-D` loops remove the filter-table REJECT this script used to insert (see the
+# header). The nft load goes LAST so its failure is q_up's status, after the backstop is
+# already in place.
 q_up(){ while iptables  -D FORWARD -i "$IF" -p udp --dport 443 -j REJECT 2>/dev/null; do :; done
-        iptables  -I FORWARD 1 -i "$IF" -p udp --dport 443 -j REJECT
         while ip6tables -D FORWARD -i "$IF" -p udp --dport 443 -j REJECT 2>/dev/null; do :; done
-        ip6tables -I FORWARD 1 -i "$IF" -p udp --dport 443 -j REJECT
         # durable backstop in the Tailscale-untouched mangle table
         iptables  -t mangle -C FORWARD -i "$IF" -p udp --dport 443 -j DROP 2>/dev/null || iptables  -t mangle -I FORWARD 1 -i "$IF" -p udp --dport 443 -j DROP
-        ip6tables -t mangle -C FORWARD -i "$IF" -p udp --dport 443 -j DROP 2>/dev/null || ip6tables -t mangle -I FORWARD 1 -i "$IF" -p udp --dport 443 -j DROP; }
+        ip6tables -t mangle -C FORWARD -i "$IF" -p udp --dport 443 -j DROP 2>/dev/null || ip6tables -t mangle -I FORWARD 1 -i "$IF" -p udp --dport 443 -j DROP
+        nft_up || {
+            logger -t cooldown-redirect -p user.err \
+                "FAILED to load nft table inet cooldown -- QUIC is only silently dropped and unroutable destinations fail slowly"
+            echo "FAILED to load nft table inet cooldown" >&2
+            return 1
+        }; }
 q_dn(){ while iptables  -D FORWARD -i "$IF" -p udp --dport 443 -j REJECT 2>/dev/null; do :; done
         while ip6tables -D FORWARD -i "$IF" -p udp --dport 443 -j REJECT 2>/dev/null; do :; done
         iptables  -t mangle -D FORWARD -i "$IF" -p udp --dport 443 -j DROP 2>/dev/null || true
-        ip6tables -t mangle -D FORWARD -i "$IF" -p udp --dport 443 -j DROP 2>/dev/null || true; }
+        ip6tables -t mangle -D FORWARD -i "$IF" -p udp --dport 443 -j DROP 2>/dev/null || true
+        /usr/sbin/nft delete table inet cooldown 2>/dev/null || true; }
 
 # Restrict the mitmproxy ports to the Tailscale interface (+ loopback). mitmproxy
 # listens on 0.0.0.0 and [::], and on a typical Pi eth0 has a LAN address AND a
@@ -209,10 +259,15 @@ case "$1" in
   # success), in the script written to fix F28.
   #
   # acct_up still runs first -- traffic accounting is unrelated to the firewall and
-  # skipping it would trade one silent gap for another -- but the exit status is fw_up's.
-  up)   r4 80; r4 443; r6 80; r6 443; q_up
+  # skipping it would trade one silent gap for another -- but the exit status carries both
+  # failures: q_up's (the nft table did not load) and fw_up's. A failed q_up must not stop
+  # fw_up from running. Two variables, not one: fw_up assigns a global `rc` of its own, so
+  # a shared name would be reset to 0 and the nft failure would exit as a success.
+  up)   r4 80; r4 443; r6 80; r6 443
+        q_rc=0; q_up || q_rc=$?
         fw_rc=0; fw_up || fw_rc=$?
         acct_up
+        [ "$q_rc" -eq 0 ] || exit "$q_rc"
         exit "$fw_rc" ;;
   down) d4 80; d4 443; d6 80; d6 443; q_dn; fw_dn; acct_dn ;;
 esac

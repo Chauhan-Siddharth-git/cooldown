@@ -4476,6 +4476,10 @@ FINDINGS = {
         "Some system files differ from what was installed.",
         "Usually a manual edit you made. Occasionally a sign of tampering.",
         "On the Pi: sudo dpkg -V lists which files, so you can tell which it is."),
+    "nftables_service": ("security",
+        "A service that would wipe the firewall is switched on.",
+        "nftables.service clears every firewall rule when it runs, including the ones that protect the Pi and send your phone through the gate.",
+        "On the Pi: sudo systemctl disable nftables. Don't start or stop it, since either can wipe the rules."),
     # --- box health: the Pi working, and your data being safe ---
     "journal_volatile": ("health",
         "The Pi's logs aren't being saved.",
@@ -4549,6 +4553,10 @@ FINDINGS = {
         "The dashboard can't be reached over Tailscale.",
         "The gate still works, but this page and the other dashboard pages won't load from your phone or laptop.",
         "On the Pi: sudo systemctl restart cooldown-app"),
+    "phone_fastfail": ("health",
+        "Apps on your phone may buffer or stall.",
+        "The rules that tell the phone straight away to use a connection the Pi can handle are missing, so apps wait for a timeout instead. The gate does not depend on them.",
+        "On the Pi: sudo systemctl restart cooldown-redirect"),
     # --- watchers: the things that watch the Pi for you ---
     "deadman_never": ("watchers",
         "The dead-man's switch has never run.",
@@ -4598,8 +4606,8 @@ FINDINGS = {
         "Your phone is using the box, but the measurement of time on www.google.com wrote "
         "no data. Usually QUIC (UDP 443) has been unblocked, or the proxy's allow-list "
         "was regenerated without the witness host. It only measures; nothing is blocked.",
-        "On the Pi: check the UDP 443 reject rule is in place, and that the proxy unit's "
-        "--allow-hosts still matches python3 deploy/gen_allow_hosts.py."),
+        "On the Pi: check UDP 443 is still refused (sudo nft list table inet cooldown), and "
+        "that the proxy unit's --allow-hosts still matches python3 deploy/gen_allow_hosts.py."),
     # --- features: is the tool actually recording what it should? ---
     "reflect_silent": ("features",
         "The “why are you here?” prompt hasn't recorded anything in 3 days.",

@@ -127,7 +127,7 @@ Also check the Tailscale **admin console** — `cooldown-docker` should appear. 
 **Layer 3 — the router plumbing is in place** (inside the container's namespace):
 ```bash
 $C exec cooldown iptables -t nat -S PREROUTING   # REDIRECT tailscale0 :80/:443 -> 8080
-$C exec cooldown iptables -S FORWARD | grep 443  # the QUIC REJECT
+$C exec cooldown nft list table inet cooldown    # QUIC reject + no-route reject
 ```
 
 **Layer 4 — the phone routes through it.** Select the exit node on the phone, then on
@@ -154,7 +154,7 @@ If a layer fails, the one below it is fine — so you only ever debug one thing.
 | Logs say `TS_AUTHKEY is required` | You didn't `cp .env.example .env` or didn't paste a key. |
 | Phone has no internet after selecting the exit node | The exit node isn't approved yet (step 3), or the container isn't forwarding — check `docker compose -f docker-compose.tailscale.yml logs cooldown` for the iptables/tailscale lines. |
 | Sites load but no gate | CA not trusted on the phone (redo step 5, incl. the iPhone "trust" toggle), or the exit node isn't actually selected on the phone. |
-| YouTube slips through | QUIC — should be blocked by the container's rules; confirm the `FORWARD ... udp --dport 443` lines appear in the logs. |
+| YouTube slips through | QUIC — should be blocked by the container's rules; confirm `$C exec cooldown iptables -t mangle -S FORWARD` shows the `udp --dport 443 -j DROP` line. |
 | Gate vanishes randomly | Your computer slept / dropped off wifi. This is the always-on problem — the reason a Pi is better. |
 | `/dev/net/tun` errors on build/run | Your Docker can't pass the tun device (rare on Docker Desktop; more common on locked-down hosts). |
 

@@ -159,7 +159,9 @@ MISSING=()
 # inotify-tools is for cooldown-cawatch: it alerts when the CA private key is read.
 # The alternative was hand-rolling inotify buffer parsing in Python to avoid one
 # 50KB package; the parsing is the part that goes subtly wrong, so the package wins.
-for p in redis-server python3-venv python3-pip iptables openssl inotify-tools; do
+# nftables is for the `nft` command cooldown-redirect.sh runs. Its service is left alone,
+# and must stay disabled: /etc/nftables.conf begins `flush ruleset`.
+for p in redis-server python3-venv python3-pip iptables nftables openssl inotify-tools; do
   dpkg -s "$p" >/dev/null 2>&1 || MISSING+=("$p")
 done
 if [ ${#MISSING[@]} -eq 0 ]; then ok "all present"

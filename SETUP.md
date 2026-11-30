@@ -43,8 +43,12 @@ the code, fork it on GitHub first and clone your fork instead.)*
 - Install dependencies:
   ```bash
   sudo apt update
-  sudo apt install -y redis-server python3-venv python3-pip iptables inotify-tools
+  sudo apt install -y redis-server python3-venv python3-pip iptables nftables inotify-tools
   ```
+  `nftables` is for the `nft` command the redirect script runs. **Leave
+  `nftables.service` disabled**: do not enable, start or stop it. Its
+  `/etc/nftables.conf` begins with `flush ruleset`, which wipes Tailscale's rules and
+  every rule the redirect script makes. The audit warns if it is enabled.
 - Set up the venv (you cloned the repo in step 0):
   ```bash
   python3 -m venv venv
@@ -83,9 +87,14 @@ Never commit or share the CA. See SECURITY.md.
 
 `deploy/cooldown-redirect.sh` transparently redirects `:80/:443` from the Tailscale
 interface into mitmproxy and blocks QUIC (UDP/443) so clients fall back to
-interceptable TCP. It installs the QUIC block in both the `filter` and (as a
-Tailscale-proof backstop) the `mangle` table — Tailscale rewrites `filter/FORWARD`
-on restart and would otherwise demote the rule.
+interceptable TCP. The block is an `nftables` reject in the script's own table,
+`inet cooldown`, with a `mangle` drop behind it as a backstop. Tailscale manages neither,
+so restarting it cannot reorder or remove them.
+
+The same table refuses, at once, any destination the current network has no route to.
+This matters on a network without IPv6: an exit node still offers it to your phone, and
+without the refusal apps stall instead of falling back to IPv4. Traffic to the box itself
+is exempt. Check with `sudo nft list table inet cooldown`.
 
 ## 6. systemd services
 

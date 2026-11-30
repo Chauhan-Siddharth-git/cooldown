@@ -14,8 +14,9 @@ FROM tailscale/tailscale:stable AS ts
 FROM python:3.12-slim
 
 # iptables + iproute2: tailscaled and the transparent-redirect rules need them.
+# nftables: the `nft` command, for the entrypoint's `inet cooldown` table.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends iptables iproute2 ca-certificates \
+    && apt-get install -y --no-install-recommends iptables nftables iproute2 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 ENV MITM_CONFDIR=/root/.mitmproxy

@@ -135,6 +135,20 @@ if tailnet_unserved && { sleep 15; tailnet_unserved; }; then
     note dashboard_tailnet "dashboard not listening on the tailnet"
 fi
 
+# The phone's fast refusals (cooldown-redirect.sh, nft_up). The gate does not depend on them
+# -- QUIC still meets the mangle drop and unroutable IPv6 still fails upstream -- so
+# nothing else would say they had gone; apps would just buffer. Broken looks like empty
+# output (no table, no nft, not allowed to list), which reads as missing: toward the alarm.
+nft_table="$(/usr/sbin/nft list table inet cooldown 2>/dev/null)"
+if [[ $nft_table != *"chain unroutable {"* || $nft_table != *"chain quic {"* ]]; then
+    note phone_fastfail "nft table inet cooldown missing -- QUIC is only silently dropped and IPv6 without a route fails slowly (apps buffer / stall); systemctl restart cooldown-redirect"
+fi
+# Debian's nftables.service loads /etc/nftables.conf, which begins "flush ruleset":
+# enabled, it wipes Tailscale's rules and every rule made here the next time it runs.
+if [ "$(systemctl is-enabled nftables.service 2>/dev/null)" = "enabled" ]; then
+    note nftables_service "nftables.service is enabled -- its config flushes the whole ruleset at boot; systemctl disable nftables (do not start or stop it)"
+fi
+
 # Exposure depends on the POLICY, not just on which ports a rule names. Under the old
 # default-ACCEPT this was "any wildcard listener nobody wrote a rule for"; the moment the
 # policy became DROP that inverted -- an unnamed port is now blocked, not open. Verified

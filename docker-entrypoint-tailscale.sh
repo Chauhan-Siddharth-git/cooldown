@@ -46,14 +46,36 @@ for port in 80 443; do
       || iptables -t nat -A PREROUTING -i tailscale0 -p tcp --dport "$port" -j REDIRECT --to-ports 8080
 done
 
-# Kill QUIC (UDP/443) so browsers fall back to interceptable TCP. Two layers, because
-# tailscaled manages the filter table and can reorder a lone REJECT below its own rules
-# (the exact "YouTube slipped through over QUIC" bug from the Pi). The mangle DROP is
-# in a table Tailscale doesn't touch, so it always fires.
-iptables -C FORWARD -i tailscale0 -p udp --dport 443 -j REJECT 2>/dev/null \
-  || iptables -I FORWARD 1 -i tailscale0 -p udp --dport 443 -j REJECT
+# Kill QUIC (UDP/443) so browsers fall back to interceptable TCP. Two layers, both in
+# tables tailscaled does not manage (it can reorder the filter table, which is the exact
+# "YouTube slipped through over QUIC" bug from the Pi): an nftables REJECT in our own
+# `inet cooldown` table below, which tells the client at once, and this mangle DROP behind
+# it as the backstop.
 iptables -t mangle -C FORWARD -i tailscale0 -p udp --dport 443 -j DROP 2>/dev/null \
   || iptables -t mangle -I FORWARD 1 -i tailscale0 -p udp --dport 443 -j DROP
+
+# The same table refuses destinations this container has no route to. Docker networks are
+# often IPv4-only while the exit node still offers the phone IPv6; refused at once, an app
+# falls back to IPv4 instead of stalling. Same ruleset as deploy/cooldown-redirect.sh,
+# whose header explains each rule. Keep the `type local accept` line: without it the
+# rejects also refuse everything sent to this container itself, the dashboard included.
+# A load failure is reported, not fatal: gating does not depend on this table.
+nft -f - <<'EOF' || echo "[redirect] WARNING: could not load nft table inet cooldown -- QUIC is only silently dropped and unroutable destinations fail slowly" >&2
+table inet cooldown {}
+delete table inet cooldown
+table inet cooldown {
+  chain unroutable {
+    type filter hook prerouting priority -160;
+    iifname "tailscale0" fib daddr type local accept
+    iifname "tailscale0" ct state new meta l4proto tcp fib daddr oif missing counter reject with tcp reset
+    iifname "tailscale0" ct state new fib daddr oif missing counter reject with icmpx no-route
+  }
+  chain quic {
+    type filter hook prerouting priority -165;
+    iifname "tailscale0" udp dport 443 counter reject
+  }
+}
+EOF
 
 # --- The app ---------------------------------------------------------------
 python3 app.py &   # Flask brain on 127.0.0.1:5000

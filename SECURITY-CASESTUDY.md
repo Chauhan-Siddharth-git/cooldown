@@ -1638,8 +1638,10 @@ not eliminated. Naming them is itself good practice.
 - **Never trust the client for a security decision.** Validate where you control it
   — the box, not the browser. (Same reason changing your phone's clock can't skip
   the cooldown: the Pi is the authority.)
-- **Defense in depth.** WireGuard *and* TLS; firewall *and* bind rules; filter *and*
-  mangle QUIC blocks. Each layer backstops the next.
+- **Defense in depth.** WireGuard *and* TLS; firewall *and* bind rules; an nftables
+  reject *and* a mangle drop for QUIC. Each layer backstops the next. Check that each one
+  can actually run: the first QUIC pair was a filter-table reject behind that same mangle
+  drop, and it never saw a packet.
 - **Minimize and default-deny.** Narrowest interface, tightest allow-list,
   drop-by-default. Every open port/wildcard/"contains" is surface you didn't need.
 - **Mind the parser gap.** When two components read input differently, the
