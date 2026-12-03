@@ -3503,6 +3503,220 @@ CPU_PAGE = """
 </html>
 """
 
+DESK_PAGE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Desk</title>
+{#- An old phone propped up on the desk, screen always on. Box origin, read-only: it
+    reads /remaining same-origin and keeps its own pomodoro timer in this origin's
+    localStorage. Chrome 80 is the floor, so no flex gap, no optional chaining. The screen
+    is AMOLED and on all day, hence the black background and the slow pixel drift. -#}
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#e9e4da;overflow:hidden;
+    font-family:Roboto,"Segoe UI",Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  #wrap{position:absolute;top:0;left:0;right:0;bottom:0;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;transition:transform 2s ease,opacity 3s ease}
+  #scene{width:100%;display:flex;justify-content:center}
+  #scene canvas{display:block}
+  #panel{display:flex;flex-direction:column;align-items:center;text-align:center;padding:12px 8px}
+  #clock{font-size:15px;color:#8a8478;letter-spacing:.08em;font-variant-numeric:tabular-nums}
+  #timer{margin:14px 0 18px;padding:6px 14px;cursor:pointer}
+  #tphase{font-size:12px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:#d9a35b}
+  #tleft{font-size:76px;font-weight:300;line-height:1.05;font-variant-numeric:tabular-nums;color:#f3ede2}
+  #tbar{height:3px;background:#1c1a17;border-radius:2px;overflow:hidden;margin-top:6px}
+  #tbar i{display:block;height:100%;width:0;background:#d9a35b}
+  #thint{font-size:11px;color:#5d584f;margin-top:8px}
+  #timer.paused #tleft{color:#9b958a}
+  #timer.brk #tphase{color:#6fc2b0} #timer.brk #tbar i{background:#6fc2b0}
+  #budget .k{font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:#5d584f}
+  #bmain{font-size:22px;margin-top:3px;font-variant-numeric:tabular-nums}
+  #bsub{font-size:12px;color:#8a8478;margin-top:3px;min-height:15px}
+  #budget.out #bmain{color:#e08a6a}
+  #budget.stale #bmain,#budget.stale #bsub{color:#4a463f}
+  @media (orientation:landscape){
+    #wrap{flex-direction:row}
+    #scene{width:auto;flex:0 0 75%}
+    #panel{flex:1 1 auto;min-width:0}
+    #tleft{font-size:46px}
+    #timer{margin:8px 0 12px;padding:4px 6px}
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  {% if scene_js %}<div id="scene"><canvas id="cd-scene-c"></canvas></div>{% endif %}
+  <div id="panel">
+    <div id="clock">&nbsp;</div>
+    <div id="timer" class="paused" role="button" aria-label="Pomodoro timer: tap to start or pause, hold to reset">
+      <div id="tphase">Focus</div>
+      <div id="tleft">50:00</div>
+      <div id="tbar"><i></i></div>
+      <div id="thint">tap to start &middot; hold to reset</div>
+    </div>
+    <div id="budget" class="stale">
+      <div class="k">Cooldown</div>
+      <div id="bmain">&ndash;</div>
+      <div id="bsub"></div>
+    </div>
+  </div>
+</div>
+{% if scene_js %}<script>{{ scene_js }}</script>{% endif %}
+<script>var DESK_LABELS = {{ labels | tojson }};</script>
+{% raw %}<script>
+(function(){
+  "use strict";
+  var wrap = document.getElementById("wrap");
+
+  /* ---- the window: same look rules as the gate (Boston's light, this device's clock) ---- */
+  var c = document.getElementById("cd-scene-c"), S = window.CooldownScene, scene = null;
+  if (c && S) {
+    scene = S.mount(c, {season: S.lookFor(new Date()).season, time: S.lookFor(new Date()).time,
+      container: document.getElementById("scene"),
+      maxHeight: function(){ return window.innerHeight * (window.innerWidth > window.innerHeight ? 0.96 : 0.56); }});
+    setInterval(function(){ var n = S.lookFor(new Date()), o = scene.look();
+      if (n.season !== o.season || n.time !== o.time) scene.setLook(n); }, 600000);
+  }
+
+  /* ---- clock ---- */
+  var clockEl = document.getElementById("clock");
+  function two(n){ return (n < 10 ? "0" : "") + n; }
+  function clock(){ var d = new Date(); clockEl.textContent = two(d.getHours()) + ":" + two(d.getMinutes()); }
+
+  /* ---- pomodoro: 50 / 10 (Deep). Focus ends -> break starts by itself; break ends -> wait for a tap. ---- */
+  var FOCUS = 50 * 60000, BREAK = 10 * 60000, KEY = "desk-timer-v1";
+  var tEl = document.getElementById("timer"), leftEl = document.getElementById("tleft"),
+      phaseEl = document.getElementById("tphase"), barEl = document.querySelector("#tbar i"),
+      hintEl = document.getElementById("thint");
+  function dur(p){ return p === "break" ? BREAK : FOCUS; }
+  function fresh(){ return {phase: "focus", left: FOCUS, endsAt: 0}; }
+  function load(){
+    try { var s = JSON.parse(localStorage.getItem(KEY));
+      if (s && (s.phase === "focus" || s.phase === "break") && typeof s.left === "number") return s; } catch (e) {}
+    return fresh();
+  }
+  function save(){ try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} }
+  var st = load();
+
+  var audio = null;
+  function chime(){
+    if (!audio) return;
+    try {
+      var t0 = audio.currentTime;
+      [660, 880, 990].forEach(function(f, i){
+        var o = audio.createOscillator(), g = audio.createGain(), t = t0 + i * 0.35;
+        o.type = "sine"; o.frequency.value = f;
+        g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25, t + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 1.2);
+        o.connect(g); g.connect(audio.destination); o.start(t); o.stop(t + 1.3);
+      });
+    } catch (e) {}
+  }
+
+  // Catch up after the page was closed or the phone slept: walk the phases forward from
+  // the stored end time, and only chime for an ending that happened just now.
+  function advance(now){
+    var rang = false;
+    while (st.endsAt && st.endsAt <= now) {
+      var recent = now - st.endsAt < 60000;
+      if (st.phase === "focus") { st = {phase: "break", left: BREAK, endsAt: st.endsAt + BREAK}; }
+      else { st = {phase: "focus", left: FOCUS, endsAt: 0}; }
+      rang = rang || recent;
+    }
+    if (rang) chime();
+    return rang;
+  }
+  function fmt(ms){ var s = Math.max(0, Math.ceil(ms / 1000)); return two(Math.floor(s / 60)) + ":" + two(s % 60); }
+  function render(){
+    var now = Date.now();
+    if (advance(now)) save();
+    var left = st.endsAt ? st.endsAt - now : st.left, running = !!st.endsAt;
+    leftEl.textContent = fmt(left);
+    phaseEl.textContent = st.phase === "break" ? "Break" : "Focus";
+    barEl.style.width = (100 * (1 - left / dur(st.phase))).toFixed(2) + "%";
+    tEl.className = (running ? "" : "paused") + (st.phase === "break" ? " brk" : "");
+    hintEl.innerHTML = running ? "tap to pause" : (left < dur(st.phase) ? "tap to resume &middot; hold to reset" : "tap to start");
+    document.title = running ? fmt(left) + " \\u00b7 Desk" : "Desk";
+  }
+  function toggle(){
+    if (!audio) { try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (audio && audio.state === "suspended") audio.resume();
+    var now = Date.now();
+    if (st.endsAt) { st.left = Math.max(0, st.endsAt - now); st.endsAt = 0; }
+    else { st.endsAt = now + st.left; }
+    save(); render();
+  }
+  function reset(){ st = fresh(); save(); render(); }
+  var holdT = 0, held = false;
+  tEl.addEventListener("pointerdown", function(e){ held = false; e.preventDefault();
+    holdT = setTimeout(function(){ held = true; reset(); }, 800); });
+  tEl.addEventListener("pointerup", function(){ clearTimeout(holdT); if (!held) toggle(); });
+  tEl.addEventListener("pointercancel", function(){ clearTimeout(holdT); });
+  tEl.addEventListener("contextmenu", function(e){ e.preventDefault(); });
+
+  /* ---- budget: /remaining, same origin. All sites share the main pool, but caps differ
+     per site, so show the number most sites have and name the exceptions. ---- */
+  var bEl = document.getElementById("budget"), bMain = document.getElementById("bmain"),
+      bSub = document.getElementById("bsub");
+  function mins(sec){ return sec >= 60 ? Math.floor(sec / 60) + " min" : (sec > 0 ? "<1 min" : "0 min"); }
+  function drawBudget(d){
+    var groups = {}, cool = 0, k;
+    for (k in d) { if (!d.hasOwnProperty(k)) continue;
+      var m = mins(d[k].remaining); (groups[m] = groups[m] || []).push(k);
+      cool = Math.max(cool, d[k].cooldown || 0); }
+    var best = null;
+    for (k in groups) if (!best || groups[k].length > groups[best].length) best = k;
+    if (!best) return;
+    bMain.textContent = best + " left";
+    var extra = [];
+    for (k in groups) if (k !== best) groups[k].forEach(function(s){ extra.push((DESK_LABELS[s] || s) + " " + k.replace(" min", "")); });
+    bSub.textContent = cool > 0 ? "back in " + Math.ceil(cool / 60) + " min" : extra.join(" \\u00b7 ");
+    bEl.className = best === "0 min" ? "out" : "";
+  }
+  function poll(){
+    fetch("/remaining", {cache: "no-store", credentials: "same-origin"})
+      .then(function(r){ if (!r.ok) throw r.status; return r.json(); })
+      .then(drawBudget)
+      .catch(function(){ bEl.className = "stale"; bSub.textContent = "box unreachable"; });
+  }
+
+  /* ---- living on a desk: drift a few pixels against burn-in, dim at night, reload twice
+     a day so a deploy (or the other picture) arrives without anyone touching it ---- */
+  function drift(){
+    var dx = Math.round(Math.random() * 8 - 4), dy = Math.round(Math.random() * 8 - 4);
+    wrap.style.transform = "translate(" + dx + "px," + dy + "px)";
+    var h = new Date().getHours();
+    wrap.style.opacity = (h >= 23 || h < 7) ? "0.45" : "1";
+  }
+  var loadedAt = Date.now();
+  function maybeReload(){ if (Date.now() - loadedAt > 12 * 3600000 && !st.endsAt) location.reload(); }
+
+  clock(); render(); poll(); drift();
+  setInterval(function(){ clock(); render(); }, 500);
+  setInterval(poll, 30000);
+  setInterval(function(){ drift(); maybeReload(); }, 180000);
+  document.addEventListener("visibilitychange", function(){ if (!document.hidden) { poll(); render(); } });
+})();
+</script>{% endraw %}
+</body>
+</html>
+"""
+
+
+@app.route('/desk')
+def desk():
+    """The desk display: the gate's window picture, a pomodoro timer and the budget left,
+    for an old phone propped up next to the laptop. Box origin (addon.MOVED_TO_BOX), GET
+    only, writes nothing: the timer lives in the browser and the budget is read from
+    /remaining by the page itself."""
+    return render_page(DESK_PAGE, scene_js=scene_js(),
+                       labels={s: SITES[s]["label"] for s in SITES})
+
+
 @app.route('/cpu')
 def cpu_detail():
     d = collect_health()
