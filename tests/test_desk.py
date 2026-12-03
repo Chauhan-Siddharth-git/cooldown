@@ -66,3 +66,9 @@ def test_desk_survives_a_missing_picture(client, monkeypatch):
     assert r.status_code == 200
     html = r.get_data(as_text=True)
     assert '<canvas id="cd-scene-c">' not in html and 'id="timer"' in html
+
+
+def test_a_tap_asks_for_fullscreen(client):
+    """On the phone, Chrome's address bar stays unless the page requests fullscreen."""
+    html = client.get("/desk").get_data(as_text=True)
+    assert "requestFullscreen" in html
