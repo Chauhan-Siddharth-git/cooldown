@@ -3566,7 +3566,7 @@ DESK_PAGE = """
   </div>
 </div>
 {% if scene_js %}<script>{{ scene_js }}</script>{% endif %}
-<script>var DESK_LABELS = {{ labels | tojson }};</script>
+<script>var DESK_LABELS = {{ labels | tojson }}, DESK_NIGHT = {{ night | tojson }};</script>
 {% raw %}<script>
 (function(){
   "use strict";
@@ -3698,14 +3698,28 @@ DESK_PAGE = """
   function drift(){
     var dx = Math.round(Math.random() * 8 - 4), dy = Math.round(Math.random() * 8 - 4);
     wrap.style.transform = "translate(" + dx + "px," + dy + "px)";
-    var h = new Date().getHours();
-    wrap.style.opacity = (h >= 23 || h < 7) ? "0.45" : "1";
   }
+
+  /* ---- night: fully black from the curfew to the morning reset, on this device's clock.
+     Black AMOLED pixels are switched off, so a black screen neither ages nor burns in --
+     dimming alone still wore it 24 hours a day. A running timer keeps the screen up (you
+     are clearly at the desk), and a tap shows it for a minute. ---- */
+  var peekUntil = 0;
+  function inNight(h){ var s = DESK_NIGHT[0], e = DESK_NIGHT[1];
+    return s > e ? (h >= s || h < e) : (h >= s && h < e); }
+  function night(){
+    var dark = inNight(new Date().getHours()) && !st.endsAt && Date.now() > peekUntil;
+    wrap.style.visibility = dark ? "hidden" : "visible";
+    return dark;
+  }
+  // Capture phase, so a tap on the black screen only wakes it and starts nothing.
+  document.addEventListener("pointerup", function(){
+    if (night()) { peekUntil = Date.now() + 60000; night(); } }, true);
   var loadedAt = Date.now();
   function maybeReload(){ if (Date.now() - loadedAt > 12 * 3600000 && !st.endsAt) location.reload(); }
 
-  clock(); render(); poll(); drift();
-  setInterval(function(){ clock(); render(); }, 500);
+  clock(); render(); poll(); drift(); night();
+  setInterval(function(){ clock(); render(); night(); }, 500);
   setInterval(poll, 30000);
   setInterval(function(){ drift(); maybeReload(); }, 180000);
   document.addEventListener("visibilitychange", function(){ if (!document.hidden) { poll(); render(); } });
@@ -3723,7 +3737,8 @@ def desk():
     only, writes nothing: the timer lives in the browser and the budget is read from
     /remaining by the page itself."""
     return render_page(DESK_PAGE, scene_js=scene_js(),
-                       labels={s: SITES[s]["label"] for s in SITES})
+                       labels={s: SITES[s]["label"] for s in SITES},
+                       night=[NIGHT_START_HOUR, NIGHT_END_HOUR])
 
 
 @app.route('/cpu')

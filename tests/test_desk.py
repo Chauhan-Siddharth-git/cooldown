@@ -72,3 +72,12 @@ def test_a_tap_asks_for_fullscreen(client):
     """On the phone, Chrome's address bar stays unless the page requests fullscreen."""
     html = client.get("/desk").get_data(as_text=True)
     assert "requestFullscreen" in html
+
+
+def test_the_screen_goes_black_for_the_curfew_not_just_dim(client):
+    """AMOLED: a dimmed pixel still ages, a black one is off. The page blanks itself over the
+    box's own night hours, so the desk and the curfew agree on when night is."""
+    html = client.get("/desk").get_data(as_text=True)
+    assert f"DESK_NIGHT = [{budget.NIGHT_START_HOUR}, {budget.NIGHT_END_HOUR}]" in html
+    assert 'visibility = dark ? "hidden"' in html
+    assert "opacity = (h" not in html
