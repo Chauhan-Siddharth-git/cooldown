@@ -3659,8 +3659,9 @@ DESK_PAGE = """
   tEl.addEventListener("contextmenu", function(e){ e.preventDefault(); });
 
   // Chrome keeps its address bar unless the page asks for fullscreen, and only a tap may
-  // ask. So the first tap anywhere hides it (again after each reload).
-  document.addEventListener("pointerdown", function(){
+  // ask -- and a touch only counts as asking when the finger lifts (pointerup, not
+  // pointerdown). So the first tap anywhere hides it (again after each reload).
+  document.addEventListener("pointerup", function(){
     var el = document.documentElement, fs = document.fullscreenElement || document.webkitFullscreenElement;
     var req = el.requestFullscreen || el.webkitRequestFullscreen;
     if (!fs && req) { try { var p = req.call(el); if (p && p.catch) p.catch(function(){}); } catch (e) {} }
