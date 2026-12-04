@@ -1843,7 +1843,13 @@ class BudgetAddon:
         # genuine page at /budget-something on a gated site -- served with no heartbeat, so
         # uncharged -- and several news domains do run a /budget section. The request side
         # deliberately requires an exact match; these two disagreeing is the whole bug.
-        if flow.request.path == "/budget" or flow.request.path.startswith("/budget/"):
+        # The PATH, without its query string, exactly as the request side splits it.
+        # flow.request.path carries the query, so "/budget?site=instagram" (where /enter
+        # redirects when it refuses) matched neither test, and on Instagram -- injected on
+        # every page, session or not -- the gate got a heartbeat whose 403 reloaded it,
+        # about once a second, forever (found 2026-12-03 with focus blocks).
+        rpath = urlsplit(flow.request.path).path
+        if rpath == "/budget" or rpath.startswith("/budget/"):
             return  # don't inject into the budget/enter pages themselves
 
         if "text/html" not in flow.response.headers.get("content-type", ""):

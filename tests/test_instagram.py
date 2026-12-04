@@ -698,3 +698,23 @@ def test_instagram_cap_is_its_own_slice_of_the_pool(rdb, day):
     rdb.set("spent:main", budget.SITES["instagram"]["budget_seconds"])
     assert budget.get_remaining_budget("instagram") == 0
     assert budget.get_remaining_budget("youtube") > 0     # a bigger slice survives
+
+
+@pytest.mark.parametrize("path", ["/budget?site=instagram", "/budget?site=instagram&next=x",
+                                  "/budget/enter?site=instagram"])
+def test_a_gate_reached_with_a_query_string_is_never_injected(rdb, path):
+    """/enter redirects to /budget?site=instagram when it refuses (a focus block, a race
+    with a cooldown). flow.request.path carries the query, so an exact "/budget" test
+    missed it, Instagram's no-session injection put a heartbeat on the gate, and its 403
+    reloaded the page about once a second, forever."""
+    f = mkflow(path, body="<html><body>THE GATE</body></html>")
+    addon.BudgetAddon().response(f)
+    assert "heartbeat" not in f.response.text
+    assert "THE GATE" in f.response.text
+
+
+def test_a_page_merely_named_like_the_gate_is_still_injected(rdb):
+    """The split must not widen the exemption: /budgeting?x=1 is the site's own page."""
+    f = mkflow("/budgeting?x=1")
+    addon.BudgetAddon().response(f)
+    assert "heartbeat" in f.response.text

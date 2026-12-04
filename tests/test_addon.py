@@ -967,3 +967,11 @@ def test_audit_witness_silent_is_per_client(wit, tmp_path):
     wit.set("witness_watch_since", now - 3600)
     wit.delete(f"witness_hour:{day(1)}:21:google:100.64.0.9")
     assert not run(), "fired before the witness had watched for 3 days"
+
+
+def test_a_gate_with_a_query_string_is_not_injected_during_a_session(rdb, session):
+    """Same bug as test_instagram's, on a site injected only during a session."""
+    session("reddit", "active")
+    gate = mkflow("www.reddit.com", "/budget?site=reddit", body=HTML)
+    addon.BudgetAddon().response(gate)
+    assert gate.response.text == HTML
