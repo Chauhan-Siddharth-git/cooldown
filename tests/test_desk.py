@@ -81,3 +81,13 @@ def test_the_screen_goes_black_for_the_curfew_not_just_dim(client):
     assert f"DESK_NIGHT = [{budget.NIGHT_START_HOUR}, {budget.NIGHT_END_HOUR}]" in html
     assert 'visibility = dark ? "hidden"' in html
     assert "opacity = (h" not in html
+
+
+def test_the_timer_offers_the_laptop_timers_three_lengths_and_starts_on_classic(client):
+    """25/5, 50/10, 90/20 -- timer.html's Classic, Deep and Ultradian -- with the classic
+    pomodoro as the default."""
+    html = client.get("/desk").get_data(as_text=True)
+    for m, label in (("classic", "25/5"), ("deep", "50/10"), ("ultra", "90/20")):
+        assert f'<span data-m="{m}">{label}</span>' in html
+    assert 'return fresh("classic");' in html
+    assert '<div id="tleft">25:00</div>' in html

@@ -3533,6 +3533,11 @@ DESK_PAGE = """
   #thint{font-size:11px;color:#5d584f;margin-top:8px}
   #timer.paused #tleft{color:#9b958a}
   #timer.brk #tphase{color:#6fc2b0} #timer.brk #tbar i{background:#6fc2b0}
+  #modes{margin:-8px 0 16px;white-space:nowrap}
+  #modes span{display:inline-block;font-size:12px;color:#5d584f;padding:4px 7px;margin:0 2px;
+    border:1px solid #23211d;border-radius:10px;cursor:pointer;font-variant-numeric:tabular-nums}
+  #modes span.on{color:#e9e4da;border-color:#5d584f}
+  #modes span.next{color:#d9a35b;border-style:dashed;border-color:#6b5434}
   #budget .k{font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:#5d584f}
   #bmain{font-size:22px;margin-top:3px;font-variant-numeric:tabular-nums}
   #bsub{font-size:12px;color:#8a8478;margin-top:3px;min-height:15px}
@@ -3544,6 +3549,7 @@ DESK_PAGE = """
     #panel{flex:1 1 auto;min-width:0}
     #tleft{font-size:46px}
     #timer{margin:8px 0 12px;padding:4px 6px}
+    #modes{margin:-4px 0 12px} #modes span{padding:3px 5px;margin:0 1px;font-size:11px}
   }
 </style>
 </head>
@@ -3554,9 +3560,12 @@ DESK_PAGE = """
     <div id="clock">&nbsp;</div>
     <div id="timer" class="paused" role="button" aria-label="Pomodoro timer: tap to start or pause, hold to reset">
       <div id="tphase">Focus</div>
-      <div id="tleft">50:00</div>
+      <div id="tleft">25:00</div>
       <div id="tbar"><i></i></div>
       <div id="thint">tap to start &middot; hold to reset</div>
+    </div>
+    <div id="modes" role="group" aria-label="Timer length">
+      <span data-m="classic">25/5</span><span data-m="deep">50/10</span><span data-m="ultra">90/20</span>
     </div>
     <div id="budget" class="stale">
       <div class="k">Cooldown</div>
@@ -3587,17 +3596,22 @@ DESK_PAGE = """
   function two(n){ return (n < 10 ? "0" : "") + n; }
   function clock(){ var d = new Date(); clockEl.textContent = two(d.getHours()) + ":" + two(d.getMinutes()); }
 
-  /* ---- pomodoro: 50 / 10 (Deep). Focus ends -> break starts by itself; break ends -> wait for a tap. ---- */
-  var FOCUS = 50 * 60000, BREAK = 10 * 60000, KEY = "desk-timer-v1";
+  /* ---- pomodoro, in the laptop timer's three fixed modes (timer.html: Classic, Deep,
+     Ultradian). Focus ends -> break starts by itself; break ends -> wait for a tap. Picking a
+     length mid-block queues it for the next focus block instead of cutting this one short,
+     as the laptop timer does. ---- */
+  var MODES = {classic: {focus: 25, brk: 5}, deep: {focus: 50, brk: 10}, ultra: {focus: 90, brk: 20}};
+  var KEY = "desk-timer-v2";
   var tEl = document.getElementById("timer"), leftEl = document.getElementById("tleft"),
       phaseEl = document.getElementById("tphase"), barEl = document.querySelector("#tbar i"),
-      hintEl = document.getElementById("thint");
-  function dur(p){ return p === "break" ? BREAK : FOCUS; }
-  function fresh(){ return {phase: "focus", left: FOCUS, endsAt: 0}; }
+      hintEl = document.getElementById("thint"), modesEl = document.getElementById("modes");
+  function dur(p, m){ m = MODES[m || st.mode]; return (p === "break" ? m.brk : m.focus) * 60000; }
+  function fresh(m){ return {phase: "focus", left: MODES[m].focus * 60000, endsAt: 0, mode: m, next: null}; }
   function load(){
     try { var s = JSON.parse(localStorage.getItem(KEY));
-      if (s && (s.phase === "focus" || s.phase === "break") && typeof s.left === "number") return s; } catch (e) {}
-    return fresh();
+      if (s && (s.phase === "focus" || s.phase === "break") && typeof s.left === "number" && MODES[s.mode]) {
+        if (!MODES[s.next]) s.next = null; return s; } } catch (e) {}
+    return fresh("classic");
   }
   function save(){ try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} }
   var st = load();
@@ -3623,8 +3637,8 @@ DESK_PAGE = """
     var rang = false;
     while (st.endsAt && st.endsAt <= now) {
       var recent = now - st.endsAt < 60000;
-      if (st.phase === "focus") { st = {phase: "break", left: BREAK, endsAt: st.endsAt + BREAK}; }
-      else { st = {phase: "focus", left: FOCUS, endsAt: 0}; }
+      if (st.phase === "focus") { st.phase = "break"; st.left = dur("break"); st.endsAt += st.left; }
+      else { st = fresh(st.next || st.mode); }
       rang = rang || recent;
     }
     if (rang) chime();
@@ -3641,7 +3655,20 @@ DESK_PAGE = """
     tEl.className = (running ? "" : "paused") + (st.phase === "break" ? " brk" : "");
     hintEl.innerHTML = running ? "tap to pause" : (left < dur(st.phase) ? "tap to resume &middot; hold to reset" : "tap to start");
     document.title = running ? fmt(left) + " \\u00b7 Desk" : "Desk";
+    var chips = modesEl.getElementsByTagName("span");
+    for (var i = 0; i < chips.length; i++) { var m = chips[i].getAttribute("data-m");
+      chips[i].className = m === st.mode ? "on" : (m === st.next ? "next" : ""); }
+    if (st.next) hintEl.innerHTML = hintEl.innerHTML + " &middot; " + MODES[st.next].focus + "/" + MODES[st.next].brk + " next";
   }
+  // Untouched block (focus, full length, not running): switch now. Otherwise queue it.
+  function pick(m){
+    if (!MODES[m]) return;
+    if (st.phase === "focus" && !st.endsAt && st.left === dur("focus")) st = fresh(m);
+    else st.next = (m === st.mode) ? null : m;
+    save(); render();
+  }
+  modesEl.addEventListener("pointerup", function(e){
+    var m = e.target && e.target.getAttribute && e.target.getAttribute("data-m"); if (m) pick(m); });
   function toggle(){
     if (!audio) { try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
     if (audio && audio.state === "suspended") audio.resume();
@@ -3650,7 +3677,7 @@ DESK_PAGE = """
     else { st.endsAt = now + st.left; }
     save(); render();
   }
-  function reset(){ st = fresh(); save(); render(); }
+  function reset(){ st = fresh(st.next || st.mode); save(); render(); }
   var holdT = 0, held = false;
   tEl.addEventListener("pointerdown", function(e){ held = false; e.preventDefault();
     holdT = setTimeout(function(){ held = true; reset(); }, 800); });
@@ -3682,7 +3709,7 @@ DESK_PAGE = """
     if (!best) return;
     bMain.textContent = best + " left";
     var extra = [];
-    for (k in groups) if (k !== best) groups[k].forEach(function(s){ extra.push((DESK_LABELS[s] || s) + " " + k.replace(" min", "")); });
+    for (k in groups) if (k !== best) groups[k].forEach(function(s){ extra.push((DESK_LABELS[s] || s) + ": " + k); });
     bSub.textContent = cool > 0 ? "back in " + Math.ceil(cool / 60) + " min" : extra.join(" \\u00b7 ");
     bEl.className = best === "0 min" ? "out" : "";
   }
