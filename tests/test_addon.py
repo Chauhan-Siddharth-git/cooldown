@@ -478,6 +478,20 @@ def test_block_covers_subdomains_but_not_lookalikes():
         assert not addon.host_matches(h, addon.BLOCKED_HOSTS), h
 
 
+def test_paywall_bypass_mirrors_are_blocked_all_day_but_the_wayback_machine_is_not():
+    """PLAN.md, "Paywall bypass": the articles these unlock are gated news, so a mirror
+    is an ungated side door into the shared pool. archive.org has other uses and stays
+    open; 12ft.io must not catch a lookalike like 112ft.io."""
+    for h in ("12ft.io", "www.12ft.io", "1ft.io", "archive.ph", "archive.today",
+              "archive.is", "archive.md", "archive.li", "archive.vn", "archive.fo",
+              "removepaywall.com", "www.removepaywall.com", "smry.ai"):
+        assert addon.host_matches(h, addon.BLOCKED_HOSTS), h
+        assert addon.blocked_now(h, _at(3)) and addon.blocked_now(h, _at(15)), h
+    for h in ("archive.org", "web.archive.org", "112ft.io", "theatlantic.com",
+              "archive.phx.example"):
+        assert not addon.host_matches(h, addon.BLOCKED_HOSTS), h
+
+
 def test_shipped_window_covers_the_hour_it_was_actually_played():
     """The regression. 23:57 is the only timestamp here with evidence behind it."""
     assert addon.blocked_now("mason.zombsroyale.io", _at(23)), (

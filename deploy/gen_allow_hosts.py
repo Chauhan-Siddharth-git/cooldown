@@ -50,7 +50,13 @@ EXTRA = ["mitm.it"]
 #
 # The time window lives in addon.py: outside blocked hours the addon sets
 # ignore_connection on the ClientHello and the traffic passes through untouched.
-BLOCKED = ["zombsroyale.io", "4chan.org", "4channel.org", "4cdn.org"]
+BLOCKED = ["zombsroyale.io", "4chan.org", "4channel.org", "4cdn.org",
+           # Paywall bypass (added 2026-12-03): the articles they unlock are gated news on
+           # their own domains (theatlantic.com etc.), so a mirror is an ungated side door.
+           "12ft.io", "1ft.io", "removepaywall.com", "smry.ai",
+           # archive.today and its mirror TLDs. Not archive.org: the Wayback Machine stays open.
+           "archive.ph", "archive.today", "archive.is", "archive.md", "archive.li",
+           "archive.vn", "archive.fo"]
 
 
 # Hosts the box decrypts-nothing-of but WATCHES: --allow-hosts makes the TLS layer run so

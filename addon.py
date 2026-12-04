@@ -1037,7 +1037,13 @@ def _is_cross_origin(flow):
 # ignore_connection and the traffic passes through unread -- no decryption attempted,
 # which matters: this host is only decrypted in order to be broken, and outside the
 # window there is no reason to look at it. Inside the window it lets both mechanisms run.
-BLOCKED_HOSTS = ["zombsroyale.io", "4chan.org", "4channel.org", "4cdn.org"]
+BLOCKED_HOSTS = ["zombsroyale.io", "4chan.org", "4channel.org", "4cdn.org",
+                 # Paywall bypass (added 2026-12-03): the articles they unlock are gated news on
+                 # their own domains (theatlantic.com etc.), so a mirror is an ungated side door.
+                 "12ft.io", "1ft.io", "removepaywall.com", "smry.ai",
+                 # archive.today and its mirror TLDs. Not archive.org: the Wayback Machine stays open.
+                 "archive.ph", "archive.today", "archive.is", "archive.md", "archive.li",
+                 "archive.vn", "archive.fo"]
 
 # A diagnostic, not a control. Passthrough connections log only an IP -- the proxy never
 # learns their hostname because it never intercepts them -- so "does the app actually talk
