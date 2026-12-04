@@ -74,6 +74,10 @@ of blocking, it:
   slot machine without removing the utility.
 - **Winds down at night:** a soft bedtime curfew (with a small, independent night
   buffer) instead of a hard shutoff.
+- **Closes the feeds while you focus:** start a pomodoro (25/5, 50/10 or 90/20) on
+  the box's `/focus` page or the `/desk` display, and every gated site except Music
+  shows a focus gate on every device until the break. Soft, like the curfew: "End this
+  block" is always one tap away, and it's logged as ended early.
 - **Is yours.** No subscription, no account, no telemetry. All state is local.
 
 It's closest in spirit to running your own [openpilot](https://github.com/commaai/openpilot):

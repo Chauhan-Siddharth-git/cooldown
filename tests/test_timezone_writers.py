@@ -59,6 +59,14 @@ def test_entering_counts_under_the_accounting_day(far, client, day):
     assert far.get(f"entries:{box_day(T)}") is None
 
 
+def test_the_focus_log_files_a_block_under_the_accounting_day(far, client):
+    """focus_log:{day} (PLAN.md, Focus blocks) is a date key like the others."""
+    hdr = {"Origin": "http://localhost", "Sec-Fetch-Site": "same-origin"}
+    assert client.post("/focus", data={"action": "start", "m": "classic"}, headers=hdr).status_code == 303
+    assert client.post("/focus", data={"action": "end"}, headers=hdr).status_code == 303
+    assert far.keys("focus_log:*") == [f"focus_log:{far_day(T)}"], "filed under the box's date"
+
+
 def test_the_passive_meter_writes_in_the_accounting_zone(far):
     addon._SHADOW.clear()
     for i in range(4):

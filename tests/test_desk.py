@@ -16,7 +16,7 @@ def test_desk_is_served_by_the_box_and_never_on_a_gated_site():
 
 
 def test_desk_is_get_only():
-    """Nothing on the desk changes state: the timer lives in the browser."""
+    """/desk itself changes nothing: the page drives the timer through POST /focus."""
     rules = [r for r in budget.app.url_map.iter_rules() if r.rule == "/desk"]
     assert len(rules) == 1
     assert rules[0].methods - {"HEAD", "OPTIONS"} == {"GET"}
@@ -85,9 +85,49 @@ def test_the_screen_goes_black_for_the_curfew_not_just_dim(client):
 
 def test_the_timer_offers_the_laptop_timers_three_lengths_and_starts_on_classic(client):
     """25/5, 50/10, 90/20 -- timer.html's Classic, Deep and Ultradian -- with the classic
-    pomodoro as the default."""
+    pomodoro shown until the box answers."""
     html = client.get("/desk").get_data(as_text=True)
     for m, label in (("classic", "25/5"), ("deep", "50/10"), ("ultra", "90/20")):
         assert f'<span data-m="{m}">{label}</span>' in html
-    assert 'return fresh("classic");' in html
     assert '<div id="tleft">25:00</div>' in html
+    # The page's lengths and the box's must agree.
+    for m, (f, b) in budget.FOCUS_MODES.items():
+        assert f"{m}: {{focus: {f}, brk: {b}}}" in html
+
+
+def test_the_desk_is_a_client_of_the_box_timer(client):
+    """Since 2026-12-03 the box keeps the block (a running one closes the gated sites on
+    every device), so the page polls and posts /focus and keeps nothing of its own."""
+    html = client.get("/desk").get_data(as_text=True)
+    assert 'fetch("/focus?fmt=json", {cache: "no-store"' in html
+    assert 'method: "POST"' in html
+    assert "setInterval(pollFocus, 5000)" in html
+    for action in ('"pause"', '"resume"', '"reset"', '"pick"'):
+        assert action in html, action
+    assert "localStorage" not in html and "desk-timer" not in html
+    assert "box unreachable" in html
+    # A poll that started before a tap must not land after it and restore the old state.
+    assert "var mine = seq;" in html and "if (mine === seq) apply(v);" in html
+    assert "if (!ok) return;\n    seq++;" in html
+    # Taps are dropped while the box is unreachable, rather than running a local timer
+    # that blocks nothing.
+    assert "if (!ok) return;" in html
+    # The chime and the local tick between polls stay.
+    assert "function chime()" in html and "setInterval(function(){ clock(); render(); night(); }, 500)" in html
+
+
+def test_night_blackout_keys_off_the_boxs_running_block(client):
+    html = client.get("/desk").get_data(as_text=True)
+    assert "&& !running() &&" in html and "st.endsAt" not in html
+
+
+def test_world_clocks_for_new_york_amsterdam_and_delhi(client):
+    """Under the local clock: NYC, AMS, DEL, each formatted in its own zone on the phone
+    (Intl, 24-hour), and a failure hides the row instead of breaking the page."""
+    html = client.get("/desk").get_data(as_text=True)
+    for tz, label in (("America/New_York", "NYC"), ("Europe/Amsterdam", "AMS"),
+                      ("Asia/Kolkata", "DEL")):
+        assert f'<div class="z" data-tz="{tz}"><div class="zl">{label}</div>' in html, tz
+    assert 'new Intl.DateTimeFormat("en-GB", {timeZone: zc[zi].getAttribute("data-tz")' in html
+    assert 'hourCycle: "h23"' in html
+    assert "catch (e) { noZones(); }" in html

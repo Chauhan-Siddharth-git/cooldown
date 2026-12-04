@@ -968,6 +968,9 @@ BUDGET_PAGE = """
         button:active{transform:scale(.985)}
         .enter{background:var(--go);color:#06120b}
         .blocked{background:#1c2028;color:var(--muted);cursor:default}
+        /* A focus block's way out: a plain link to the box, styled as a quiet button. */
+        .endfocus{display:block;padding:14px;border:1px solid var(--line);border-radius:12px;
+            color:var(--muted);font-size:15px;font-weight:600;text-decoration:none}
         .hint{font-size:12px;color:#5f6773;margin-top:2px}
         /* The lockout window sits inside the card, under the countdown. The card stays the
            only thing with a width of its own; the scene sizes its canvas to a whole
@@ -1077,6 +1080,12 @@ BUDGET_PAGE = """
                     </form>
                 </div>
             </div>
+            {% elif focus_link %}
+            {#- Ending a block happens on the box, never on this origin. No box address
+                (tailnet listener down): say where else it can be ended, rather than
+                leave the page without a way out. -#}
+            {% if mon %}<a class="endfocus" href="{{ mon }}/focus?from={{ site }}{% if at %}&at={{ at|urlencode }}{% endif %}">End this block</a>
+            {% else %}<p class="hint">End it on the desk.</p>{% endif %}
             {% elif button_text %}
             <button class="blocked" disabled>{{ button_text }}</button>
             {% endif %}
@@ -2126,6 +2135,13 @@ GATE_LINES = {
         "The cap is tapering toward lights-out. What's left is what's left.",
         "Winding down — the allowance shrinks from here, and nothing tops it up.",
     ],
+    # A running focus block (PLAN.md, Focus blocks). No moments, no time lines: the owner
+    # chose this a few minutes ago, and the page only has to say how it ends.
+    "focus": [
+        "Focus block running. Back when it ends, or end it early.",
+        "You started a focus block. This opens again at the break.",
+        "Focus time. It reopens when the block ends, or when you end it.",
+    ],
     "winddown_spent": [
         "Easing toward bedtime — back briefly at night mode, then closed.",
         "Done for now. A short night buffer later, then closed till morning.",
@@ -2544,10 +2560,222 @@ def scene_js():
     return Markup(js)
 
 
+# ---------------------------------------------------------------------------
+# Focus blocks (PLAN.md, "Focus blocks", 2026-12-03). A running pomodoro focus phase closes
+# every gated site except Music, on every device, because the gate asks the box rather
+# than the desk. Soft, like the curfew: the gate's way out is "End this block", which
+# stops the timer and is logged as ended early. Break, paused and idle use the normal rules.
+#
+# State is one Redis hash, FOCUS_KEY: mode, phase (focus|break), ends_at (box clock, only
+# while running), left (seconds, only while stopped), next (a queued mode), started_at
+# (set once a focus phase has run, so ending it can be logged). No key is an untouched
+# 25/5. Nothing here ever leaves the box as an absolute time: the Pi's clock steps at boot
+# (F21) and the phone's differs from it, so every response is seconds from now.
+# ---------------------------------------------------------------------------
+FOCUS_KEY = "focus"
+FOCUS_MODES = {"classic": (25, 5), "deep": (50, 10), "ultra": (90, 20)}   # timer.html's
+FOCUS_DEFAULT_MODE = "classic"
+FOCUS_EXEMPT = frozenset({"spotify"})       # Music plays through a focus block
+FOCUS_ACTIONS = ("start", "pause", "resume", "reset", "pick", "end")
+
+
+def _focus_total(mode, ph):
+    f, b = FOCUS_MODES[mode]
+    return (b if ph == "break" else f) * 60
+
+
+def _focus_fresh(mode):
+    """An untouched focus block, not running: what idle looks like with a mode picked."""
+    return {"mode": mode, "phase": "focus", "ends_at": None,
+            "left": float(_focus_total(mode, "focus")), "next": None, "started_at": None}
+
+
+def _focus_parse(h):
+    """The stored hash as a state dict, or None (idle). Anything malformed is idle: a
+    broken record must never hold a block open."""
+    if not h:
+        return None
+    mode, ph = h.get("mode"), h.get("phase")
+    if mode not in FOCUS_MODES or ph not in ("focus", "break"):
+        return None
+
+    def num(k):
+        try:
+            v = float(h[k])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) else None
+
+    st = {"mode": mode, "phase": ph, "ends_at": num("ends_at"), "left": num("left"),
+          "next": h.get("next") if h.get("next") in FOCUS_MODES else None,
+          "started_at": num("started_at")}
+    total = _focus_total(mode, ph)
+    if st["ends_at"] is None:
+        st["left"] = total if st["left"] is None else min(max(0.0, st["left"]), total)
+    else:
+        st["left"] = None
+    return st
+
+
+def _focus_dump(st):
+    return {k: (f"{v:.3f}" if isinstance(v, float) else str(v))
+            for k, v in st.items() if v is not None}
+
+
+def _focus_entry(st, remaining, ended_early, at):
+    """One focus_log record for the focus phase in `st`, finishing at `at` with
+    `remaining` seconds unrun. Keyed by the accounting day (local_acct), like every other
+    date key."""
+    total = _focus_total(st["mode"], "focus")
+    day = time.strftime("%Y-%m-%d", local_acct(at))
+    return day, {"mode": st["mode"], "planned_min": total // 60,
+                 "actual_min": round(max(0.0, total - remaining) / 60, 1),
+                 "ended_early": bool(ended_early)}
+
+
+def _focus_walk(st, now):
+    """Walk the phases forward to `now`, as the desk page's advance() did: focus ends ->
+    break running -> break ends -> an untouched block of the next mode, waiting for a tap.
+    Returns (state, log entries for focus phases that ran out)."""
+    logs = []
+    if st and st["ends_at"] is not None:
+        # The clock went backwards (no RTC, F21): a running phase can never have more
+        # than its own length left, so a step back cannot stretch a block.
+        total = _focus_total(st["mode"], st["phase"])
+        if st["ends_at"] - now > total:
+            st = dict(st, ends_at=now + total)
+    while st and st["ends_at"] is not None and st["ends_at"] <= now:
+        end = st["ends_at"]
+        if st["phase"] == "focus":
+            logs.append(_focus_entry(st, 0.0, False, end))
+            st = {"mode": st["mode"], "phase": "break", "left": None, "next": st["next"],
+                  "ends_at": end + _focus_total(st["mode"], "break"), "started_at": None}
+        else:
+            st = _focus_fresh(st["next"] or st["mode"])
+    return st, logs
+
+
+def _focus_remaining(st, now):
+    if st is None:
+        return float(_focus_total(FOCUS_DEFAULT_MODE, "focus"))
+    if st["ends_at"] is not None:
+        return max(0.0, st["ends_at"] - now)
+    return st["left"]
+
+
+def _focus_txn(now, change=None):
+    """Read the block, walk it to `now`, apply `change(state, now) -> (state, logs)`, and
+    write back -- only if something changed -- in one WATCHed transaction, so two
+    requests walking the same ending at once log it once, not twice."""
+    out = {}
+
+    def body(pipe):
+        before = _focus_parse(pipe.hgetall(FOCUS_KEY))
+        st, logs = _focus_walk(before, now)
+        if change is not None:
+            st, more = change(st, now)
+            logs = logs + more
+        out["st"] = st
+        if st == before and not logs:
+            return
+        pipe.multi()
+        pipe.delete(FOCUS_KEY)
+        if st is not None:
+            pipe.hset(FOCUS_KEY, mapping=_focus_dump(st))
+        for day, entry in logs:
+            pipe.rpush(f"focus_log:{day}", json.dumps(entry))
+            pipe.expire(f"focus_log:{day}", HISTORY_TTL)
+
+    r.transaction(body, FOCUS_KEY)
+    return out["st"]
+
+
+def focus_state(now=None):
+    """The block as it stands at `now`, phases walked forward (and written back if that
+    changed anything). None is an untouched 25/5."""
+    return _focus_txn(time.time() if now is None else now)
+
+
+def focus_view(st, now):
+    """What the desk and the /focus page are told: seconds only, never a clock time."""
+    mode = st["mode"] if st else FOCUS_DEFAULT_MODE
+    ph = st["phase"] if st else "focus"
+    return {"phase": ph, "mode": mode,
+            "running": bool(st and st["ends_at"] is not None),
+            "remaining": round(_focus_remaining(st, now), 1),
+            "total": _focus_total(mode, ph),
+            "next": st["next"] if st else None}
+
+
+def focus_left(site, now=None):
+    """Seconds left in a running focus phase that closes `site`; 0 when it doesn't.
+
+    Fails OPEN: any error reads as "no block", so the gate behaves exactly as it did before
+    focus blocks existed. A broken focus feature must never lock the owner out."""
+    if site in FOCUS_EXEMPT:
+        return 0
+
+    def left():
+        now_ = time.time() if now is None else now
+        st = focus_state(now_)
+        if st is None or st["phase"] != "focus" or st["ends_at"] is None:
+            return 0
+        return max(0.0, st["ends_at"] - now_)
+
+    return _try(left, 0) or 0
+
+
+def focus_active(site, now=None):
+    """True iff a focus phase is running (not paused) and `site` is not exempt."""
+    return focus_left(site, now) > 0
+
+
+def _focus_cut(st, now):
+    """End the focus phase in `st` early, if one has started: (log entries)."""
+    if st and st["phase"] == "focus" and st["started_at"] is not None:
+        return [_focus_entry(st, _focus_remaining(st, now), True, now)]
+    return []
+
+
+def focus_act(action, mode, now):
+    """Apply one desk/page action. `action` and `mode` are already validated."""
+    def change(st, now):
+        cur = st or _focus_fresh(FOCUS_DEFAULT_MODE)
+        if action == "start":
+            # A new block of `mode`, running now. Anything it replaces that had started
+            # was ended early.
+            return (dict(_focus_fresh(mode), ends_at=now + _focus_total(mode, "focus"),
+                         left=None, started_at=now),
+                    _focus_cut(st, now))
+        if action == "pause":
+            if cur["ends_at"] is None:
+                return st, []
+            return dict(cur, ends_at=None, left=_focus_remaining(cur, now)), []
+        if action == "resume":
+            if cur["ends_at"] is not None:
+                return st, []
+            started = cur["started_at"]
+            if cur["phase"] == "focus" and started is None:
+                started = now
+            return dict(cur, ends_at=now + cur["left"], left=None, started_at=started), []
+        if action in ("reset", "end"):
+            return _focus_fresh(cur["next"] or cur["mode"]), _focus_cut(st, now)
+        # pick: an untouched block switches at once; otherwise it is queued for the next
+        # focus block (picking the current length again un-queues).
+        untouched = (cur["phase"] == "focus" and cur["ends_at"] is None
+                     and cur["started_at"] is None
+                     and cur["left"] >= _focus_total(cur["mode"], "focus"))
+        if untouched:
+            return _focus_fresh(mode), []
+        return dict(cur, next=None if mode == cur["mode"] else mode), []
+
+    return _focus_txn(now, change)
+
+
 def render_gate(site, label, *, overline, message, title="", mood="wait",
                 can_enter=False, button_text="", headline="",
                 countdown=0, refresh=0, next_url="",
-                show_reflect=False, reflect_q="", refill=None):
+                show_reflect=False, reflect_q="", refill=None, focus_link=False):
     # One template, many states. `overline` is the uppercase kicker; `countdown` (secs)
     # renders a live ticking timer that reloads at zero; `headline` renders a big static
     # time; `mood` picks the accent colour (go/wait/sleep). `next_url`, when set, makes
@@ -2557,7 +2785,7 @@ def render_gate(site, label, *, overline, message, title="", mood="wait",
         can_enter=can_enter, button_text=button_text, headline=headline,
         countdown=int(countdown), refill=refill,
         refresh=refresh, next_url=next_url, at=_try(lambda: _gate_host(site), ""),
-        show_reflect=show_reflect, reflect_q=reflect_q,
+        show_reflect=show_reflect, reflect_q=reflect_q, focus_link=focus_link,
         regret_json=_try(regret_pairs, ""),
         enter_pause=ENTER_PAUSE_SECONDS,
         scene_js="" if can_enter else _try(scene_js, ""))
@@ -2571,6 +2799,19 @@ def budget_page():
     # The addon passes the original URL the user was heading to, so Enter can return
     # there instead of the site home. Validated in /enter (must be on the same site).
     nxt = _safe_next(site, request.args.get("next", ""))
+
+    # A running focus block owns the gate before anything else: before night, because the
+    # owner asked for it at that moment, and before a cooldown, whose own countdown is left
+    # running underneath. No Enter, no reflection; the way out is ending the block, on the
+    # box (the link) or on the desk. focus_left() fails open to 0, i.e. to today's gate.
+    focus = focus_left(site)
+    if focus > 0:
+        return render_gate(site, label, overline=f"{label} · Focus", mood="wait",
+            countdown=math.ceil(focus), title="Focus block", focus_link=True,
+            # Re-ask every 15 s, so a block ended elsewhere (the desk, another device's
+            # /focus page) opens this gate again without waiting out the countdown.
+            refresh=15,
+            message=gate_line("focus", label=label))
 
     # Night / wind-down own the gate (before any leftover daytime cooldown). Refill is
     # off in both; night is a small fixed buffer, wind-down a shrinking one. No cooldown
@@ -2693,7 +2934,8 @@ def enter():
     site = resolve_site(request.args.get("site"))
     cooldown = get_cooldown_remaining(site)
 
-    if not can_enter_now(site) or cooldown > 0 or get_soft_cd_remaining(site) > 0:
+    if (not can_enter_now(site) or cooldown > 0 or get_soft_cd_remaining(site) > 0
+            or focus_active(site)):
         return redirect(f'/budget?site={site}')
 
     trigger = request.form.get("trigger", "")
@@ -2761,6 +3003,21 @@ def heartbeat():
     p = pool(site)
     last = r.get(f"last_heartbeat:{p}")
     now = time.time()
+    # A focus block started while this session was live: the gap below was real use from
+    # before it began and is charged as usual; then the session ends. Nothing else -- no
+    # cooldown, soft pause, cluster brake or new picture (lockout_begins), because none of
+    # them describes what happened. So the check sits between the charge and the cap
+    # branches: a ping whose gap crosses a cap mid-block must still end here. The 403
+    # reloads the tab onto the focus gate. last_heartbeat moves to now, so another live
+    # site in the pool is not charged for this interval a second time.
+    in_focus = focus_active(site, now)
+
+    def end_for_focus():
+        r.set(f"last_heartbeat:{p}", now)
+        r.delete(f"active_token:{site}")
+        r.delete(f"session:{token}")
+        return jsonify({"status": "blocked", "remaining": 0}), 403
+
     if last:
         gap = charged_gap(now, last)
         if gap > 0:
@@ -2788,13 +3045,18 @@ def heartbeat():
             if ph == "night":
                 # Charge the independent night buffer, not the day bucket. No cooldown
                 # at night; just end the session when the small buffer is spent.
-                if r.incrbyfloat(f"night_spent:{p}", gap) >= NIGHT_BUDGET_SECONDS:
+                night_total = r.incrbyfloat(f"night_spent:{p}", gap)
+                if in_focus:
+                    return end_for_focus()
+                if night_total >= NIGHT_BUDGET_SECONDS:
                     r.delete(f"active_token:{site}")
                     r.delete(f"session:{token}")
                     _try(lockout_begins)
                     return jsonify({"status": "blocked", "remaining": 0}), 403
             else:
                 spent = r.incrbyfloat(f"spent:{p}", gap)
+                if in_focus:
+                    return end_for_focus()
                 if ph == "day":
                     # Whole bucket drained -> hard 1-hour cooldown for the pool.
                     if spent >= pool_max_budget(p):
@@ -2818,6 +3080,8 @@ def heartbeat():
                     _try(lockout_begins)
                     return jsonify({"status": "blocked", "remaining": 0}), 403
 
+    if in_focus:
+        return end_for_focus()              # a first ping, or nothing to charge
     r.set(f"last_heartbeat:{p}", now)
     remaining = get_remaining_budget(site)
     return jsonify({"status": "ok", "remaining": int(remaining), "phase": phase()})
@@ -3511,9 +3775,9 @@ DESK_PAGE = """
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
 <title>Desk</title>
-{#- An old phone propped up on the desk, screen always on. Box origin, read-only: it
-    reads /remaining same-origin and keeps its own pomodoro timer in this origin's
-    localStorage. Chrome 80 is the floor, so no flex gap, no optional chaining. The screen
+{#- An old phone propped up on the desk, screen always on. Box origin: it reads
+    /remaining same-origin, and reads and drives the pomodoro through /focus, which the
+    box keeps (a running focus block closes the gated sites everywhere). Chrome 80 is the floor, so no flex gap, no optional chaining. The screen
     is AMOLED and on all day, hence the black background and the slow pixel drift. -#}
 <style>
   html,body{margin:0;height:100%;background:#000;color:#e9e4da;overflow:hidden;
@@ -3525,6 +3789,10 @@ DESK_PAGE = """
   #scene canvas{display:block}
   #panel{display:flex;flex-direction:column;align-items:center;text-align:center;padding:12px 8px}
   #clock{font-size:15px;color:#8a8478;letter-spacing:.08em;font-variant-numeric:tabular-nums}
+  #zones{margin-top:5px;white-space:nowrap;font-variant-numeric:tabular-nums;line-height:1.2}
+  #zones .z{display:inline-block;margin:0 7px;text-align:center}
+  #zones .zl{font-size:9px;font-weight:700;letter-spacing:.14em;color:#4f4a42}
+  #zones .zt{font-size:13px;color:#6e695f;letter-spacing:.04em}
   #timer{margin:14px 0 18px;padding:6px 14px;cursor:pointer}
   #tphase{font-size:12px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:#d9a35b}
   #tleft{font-size:76px;font-weight:300;line-height:1.05;font-variant-numeric:tabular-nums;color:#f3ede2}
@@ -3533,6 +3801,7 @@ DESK_PAGE = """
   #thint{font-size:11px;color:#5d584f;margin-top:8px}
   #timer.paused #tleft{color:#9b958a}
   #timer.brk #tphase{color:#6fc2b0} #timer.brk #tbar i{background:#6fc2b0}
+  #timer.stale #tleft,#timer.stale #tphase{color:#4a463f} #timer.stale #thint{color:#e08a6a}
   #modes{margin:-8px 0 16px;white-space:nowrap}
   #modes span{display:inline-block;font-size:12px;color:#5d584f;padding:4px 7px;margin:0 2px;
     border:1px solid #23211d;border-radius:10px;cursor:pointer;font-variant-numeric:tabular-nums}
@@ -3550,6 +3819,7 @@ DESK_PAGE = """
     #tleft{font-size:46px}
     #timer{margin:8px 0 12px;padding:4px 6px}
     #modes{margin:-4px 0 12px} #modes span{padding:3px 5px;margin:0 1px;font-size:11px}
+    #zones{margin-top:3px} #zones .z{margin:0 4px} #zones .zt{font-size:12px}
   }
 </style>
 </head>
@@ -3558,6 +3828,9 @@ DESK_PAGE = """
   {% if scene_js %}<div id="scene"><canvas id="cd-scene-c"></canvas></div>{% endif %}
   <div id="panel">
     <div id="clock">&nbsp;</div>
+    <div id="zones" aria-label="World clocks">
+      <div class="z" data-tz="America/New_York"><div class="zl">NYC</div><div class="zt">&nbsp;</div></div><div class="z" data-tz="Europe/Amsterdam"><div class="zl">AMS</div><div class="zt">&nbsp;</div></div><div class="z" data-tz="Asia/Kolkata"><div class="zl">DEL</div><div class="zt">&nbsp;</div></div>
+    </div>
     <div id="timer" class="paused" role="button" aria-label="Pomodoro timer: tap to start or pause, hold to reset">
       <div id="tphase">Focus</div>
       <div id="tleft">25:00</div>
@@ -3594,27 +3867,32 @@ DESK_PAGE = """
   /* ---- clock ---- */
   var clockEl = document.getElementById("clock");
   function two(n){ return (n < 10 ? "0" : "") + n; }
-  function clock(){ var d = new Date(); clockEl.textContent = two(d.getHours()) + ":" + two(d.getMinutes()); }
+  // World clocks under it. Formatters made once; any failure (an engine without a zone,
+  // or without Intl) hides the row rather than break the page.
+  var zonesEl = document.getElementById("zones"), zones = [];
+  function noZones(){ zones = []; zonesEl.style.display = "none"; }
+  try {
+    var zc = zonesEl.getElementsByClassName("z");
+    for (var zi = 0; zi < zc.length; zi++) zones.push({el: zc[zi].getElementsByClassName("zt")[0],
+      f: new Intl.DateTimeFormat("en-GB", {timeZone: zc[zi].getAttribute("data-tz"),
+        hour: "2-digit", minute: "2-digit", hourCycle: "h23"})});
+  } catch (e) { noZones(); }
+  function clock(){ var d = new Date(); clockEl.textContent = two(d.getHours()) + ":" + two(d.getMinutes());
+    try { for (var i = 0; i < zones.length; i++) zones[i].el.textContent = zones[i].f.format(d); }
+    catch (e) { noZones(); } }
 
-  /* ---- pomodoro, in the laptop timer's three fixed modes (timer.html: Classic, Deep,
-     Ultradian). Focus ends -> break starts by itself; break ends -> wait for a tap. Picking a
-     length mid-block queues it for the next focus block instead of cutting this one short,
-     as the laptop timer does. ---- */
+  /* ---- pomodoro: the box keeps the block (GET/POST /focus), because a running focus
+     block closes the gated sites on every device, not just this one. This page is a
+     client: it polls every 5 s, ticks locally in between, and sends taps as actions. The
+     box only ever sends seconds from now; the end time is computed on this clock. Lengths
+     are the laptop timer's three (timer.html: Classic, Deep, Ultradian). ---- */
   var MODES = {classic: {focus: 25, brk: 5}, deep: {focus: 50, brk: 10}, ultra: {focus: 90, brk: 20}};
-  var KEY = "desk-timer-v2";
   var tEl = document.getElementById("timer"), leftEl = document.getElementById("tleft"),
       phaseEl = document.getElementById("tphase"), barEl = document.querySelector("#tbar i"),
       hintEl = document.getElementById("thint"), modesEl = document.getElementById("modes");
-  function dur(p, m){ m = MODES[m || st.mode]; return (p === "break" ? m.brk : m.focus) * 60000; }
-  function fresh(m){ return {phase: "focus", left: MODES[m].focus * 60000, endsAt: 0, mode: m, next: null}; }
-  function load(){
-    try { var s = JSON.parse(localStorage.getItem(KEY));
-      if (s && (s.phase === "focus" || s.phase === "break") && typeof s.left === "number" && MODES[s.mode]) {
-        if (!MODES[s.next]) s.next = null; return s; } } catch (e) {}
-    return fresh("classic");
-  }
-  function save(){ try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} }
-  var st = load();
+  // seq counts taps sent. A poll remembers it when it starts and drops its answer if a
+  // tap went out since: that answer predates the tap and would undo it for up to 5 s.
+  var st = null, at = 0, ok = false, inflight = false, seq = 0;
 
   var audio = null;
   function chime(){
@@ -3631,56 +3909,63 @@ DESK_PAGE = """
     } catch (e) {}
   }
 
-  // Catch up after the page was closed or the phone slept: walk the phases forward from
-  // the stored end time, and only chime for an ending that happened just now.
-  function advance(now){
-    var rang = false;
-    while (st.endsAt && st.endsAt <= now) {
-      var recent = now - st.endsAt < 60000;
-      if (st.phase === "focus") { st.phase = "break"; st.left = dur("break"); st.endsAt += st.left; }
-      else { st = fresh(st.next || st.mode); }
-      rang = rang || recent;
-    }
-    if (rang) chime();
-    return rang;
+  function leftMs(){ if (!st) return 25 * 60000;
+    return Math.max(0, st.remaining * 1000 - (st.running ? Date.now() - at : 0)); }
+  function running(){ return !!(st && st.running); }
+  // A new state from the box. Chime when a phase this page was watching ran out (it was
+  // running and nearly done), not when another device ended or reset it.
+  function apply(v){
+    if (st && st.running && v.phase !== st.phase && leftMs() < 15000) chime();
+    st = v; at = Date.now(); ok = true; render();
   }
+  function lost(){ ok = false; render(); }
+  function pollFocus(){
+    if (inflight) return; inflight = true;
+    var mine = seq;
+    fetch("/focus?fmt=json", {cache: "no-store", credentials: "same-origin"})
+      .then(function(r){ if (!r.ok) throw r.status; return r.json(); })
+      .then(function(v){ inflight = false; if (mine === seq) apply(v); })
+      .catch(function(){ inflight = false; if (mine === seq) lost(); });
+  }
+  // Taps do nothing while the box is unreachable: a local timer would block nothing.
+  function send(action, m){
+    if (!ok) return;
+    seq++;
+    var body = new URLSearchParams(); body.append("action", action); if (m) body.append("m", m);
+    fetch("/focus?fmt=json", {method: "POST", body: body, cache: "no-store", credentials: "same-origin"})
+      .then(function(r){ if (!r.ok) throw r.status; return r.json(); })
+      .then(apply)
+      .catch(lost);
+  }
+
   function fmt(ms){ var s = Math.max(0, Math.ceil(ms / 1000)); return two(Math.floor(s / 60)) + ":" + two(s % 60); }
   function render(){
-    var now = Date.now();
-    if (advance(now)) save();
-    var left = st.endsAt ? st.endsAt - now : st.left, running = !!st.endsAt;
+    var left = leftMs(), run = running(), ph = st ? st.phase : "focus", total = st ? st.total * 1000 : 25 * 60000;
+    // Reached zero between polls: ask the box now, which walks the phase on.
+    if (run && left <= 0) pollFocus();
     leftEl.textContent = fmt(left);
-    phaseEl.textContent = st.phase === "break" ? "Break" : "Focus";
-    barEl.style.width = (100 * (1 - left / dur(st.phase))).toFixed(2) + "%";
-    tEl.className = (running ? "" : "paused") + (st.phase === "break" ? " brk" : "");
-    hintEl.innerHTML = running ? "tap to pause" : (left < dur(st.phase) ? "tap to resume &middot; hold to reset" : "tap to start");
-    document.title = running ? fmt(left) + " \\u00b7 Desk" : "Desk";
+    phaseEl.textContent = ph === "break" ? "Break" : "Focus";
+    barEl.style.width = (100 * (1 - left / total)).toFixed(2) + "%";
+    tEl.className = (run ? "" : "paused") + (ph === "break" ? " brk" : "") + (ok ? "" : " stale");
+    if (!ok) hintEl.innerHTML = st ? "box unreachable" : "connecting&hellip;";
+    else hintEl.innerHTML = run ? "tap to pause" : (left < total ? "tap to resume &middot; hold to reset" : "tap to start");
+    document.title = run ? fmt(left) + " \\u00b7 Desk" : "Desk";
     var chips = modesEl.getElementsByTagName("span");
     for (var i = 0; i < chips.length; i++) { var m = chips[i].getAttribute("data-m");
-      chips[i].className = m === st.mode ? "on" : (m === st.next ? "next" : ""); }
-    if (st.next) hintEl.innerHTML = hintEl.innerHTML + " &middot; " + MODES[st.next].focus + "/" + MODES[st.next].brk + " next";
+      chips[i].className = st && m === st.mode ? "on" : (st && m === st.next ? "next" : ""); }
+    if (ok && st && st.next && MODES[st.next]) hintEl.innerHTML = hintEl.innerHTML + " &middot; " + MODES[st.next].focus + "/" + MODES[st.next].brk + " next";
   }
-  // Untouched block (focus, full length, not running): switch now. Otherwise queue it.
-  function pick(m){
-    if (!MODES[m]) return;
-    if (st.phase === "focus" && !st.endsAt && st.left === dur("focus")) st = fresh(m);
-    else st.next = (m === st.mode) ? null : m;
-    save(); render();
-  }
+  // The box decides: an untouched block switches now, anything else queues it.
   modesEl.addEventListener("pointerup", function(e){
-    var m = e.target && e.target.getAttribute && e.target.getAttribute("data-m"); if (m) pick(m); });
+    var m = e.target && e.target.getAttribute && e.target.getAttribute("data-m"); if (m && MODES[m]) send("pick", m); });
   function toggle(){
     if (!audio) { try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
     if (audio && audio.state === "suspended") audio.resume();
-    var now = Date.now();
-    if (st.endsAt) { st.left = Math.max(0, st.endsAt - now); st.endsAt = 0; }
-    else { st.endsAt = now + st.left; }
-    save(); render();
+    send(running() ? "pause" : "resume");
   }
-  function reset(){ st = fresh(st.next || st.mode); save(); render(); }
   var holdT = 0, held = false;
   tEl.addEventListener("pointerdown", function(e){ held = false; e.preventDefault();
-    holdT = setTimeout(function(){ held = true; reset(); }, 800); });
+    holdT = setTimeout(function(){ held = true; send("reset"); }, 800); });
   tEl.addEventListener("pointerup", function(){ clearTimeout(holdT); if (!held) toggle(); });
   tEl.addEventListener("pointercancel", function(){ clearTimeout(holdT); });
   tEl.addEventListener("contextmenu", function(e){ e.preventDefault(); });
@@ -3735,7 +4020,7 @@ DESK_PAGE = """
   function inNight(h){ var s = DESK_NIGHT[0], e = DESK_NIGHT[1];
     return s > e ? (h >= s || h < e) : (h >= s && h < e); }
   function night(){
-    var dark = inNight(new Date().getHours()) && !st.endsAt && Date.now() > peekUntil;
+    var dark = inNight(new Date().getHours()) && !running() && Date.now() > peekUntil;
     wrap.style.visibility = dark ? "hidden" : "visible";
     return dark;
   }
@@ -3743,13 +4028,14 @@ DESK_PAGE = """
   document.addEventListener("pointerup", function(){
     if (night()) { peekUntil = Date.now() + 60000; night(); } }, true);
   var loadedAt = Date.now();
-  function maybeReload(){ if (Date.now() - loadedAt > 12 * 3600000 && !st.endsAt) location.reload(); }
+  function maybeReload(){ if (Date.now() - loadedAt > 12 * 3600000 && !running()) location.reload(); }
 
-  clock(); render(); poll(); drift(); night();
+  clock(); render(); pollFocus(); poll(); drift(); night();
   setInterval(function(){ clock(); render(); night(); }, 500);
+  setInterval(pollFocus, 5000);
   setInterval(poll, 30000);
   setInterval(function(){ drift(); maybeReload(); }, 180000);
-  document.addEventListener("visibilitychange", function(){ if (!document.hidden) { poll(); render(); } });
+  document.addEventListener("visibilitychange", function(){ if (!document.hidden) { pollFocus(); poll(); render(); } });
 })();
 </script>{% endraw %}
 </body>
@@ -3761,11 +4047,157 @@ DESK_PAGE = """
 def desk():
     """The desk display: the gate's window picture, a pomodoro timer and the budget left,
     for an old phone propped up next to the laptop. Box origin (addon.MOVED_TO_BOX), GET
-    only, writes nothing: the timer lives in the browser and the budget is read from
-    /remaining by the page itself."""
+    only, writes nothing itself: the page reads and drives the timer through /focus (the
+    box's, since 2026-12-03) and reads the budget from /remaining."""
     return render_page(DESK_PAGE, scene_js=scene_js(),
                        labels={s: SITES[s]["label"] for s in SITES},
                        night=[NIGHT_START_HOUR, NIGHT_END_HOUR])
+
+
+FOCUS_PAGE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>{% if f.running %}{{ left }} · {% endif %}Focus</title>
+    {#- Box origin only (addon.MOVED_TO_BOX). The gate's "End this block" lands here, and
+        it lets any device on the tailnet start a block without the desk. Every button is
+        a same-origin form POST, which is what the cross-origin write refusal expects. -#}
+    <style>
+        :root{--bg:#0b0d10;--card:#14171d;--line:#232732;--fg:#f4f6f8;--muted:#8b93a0;
+              --faint:#5f6773;--accent:#d9a35b;--brk:#6fc2b0}
+        *{box-sizing:border-box}
+        body{margin:0;background:var(--bg);color:var(--fg);
+            font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+            -webkit-font-smoothing:antialiased;padding:28px 16px max(28px,env(safe-area-inset-bottom));
+            display:flex;justify-content:center}
+        .wrap{width:100%;max-width:420px}
+        .card{background:var(--card);border:1px solid var(--line);border-radius:16px;
+            padding:24px 18px;text-align:center}
+        .kicker{font-size:11.5px;font-weight:700;letter-spacing:.15em;text-transform:uppercase;color:var(--accent)}
+        .card.brk .kicker{color:var(--brk)}
+        .big{font-size:64px;font-weight:300;line-height:1.1;margin:8px 0 4px;font-variant-numeric:tabular-nums}
+        .card.stopped .big{color:var(--muted)}
+        .sub{font-size:13px;color:var(--muted);line-height:1.5}
+        form{margin:0}
+        .acts{display:flex;flex-direction:column;gap:10px;margin-top:20px}
+        .row{display:flex;gap:8px}
+        .row form{flex:1}
+        button{width:100%;padding:14px;font-size:15px;font-weight:600;border-radius:12px;cursor:pointer;
+            border:1px solid var(--line);background:transparent;color:var(--fg);
+            -webkit-tap-highlight-color:transparent}
+        button.main{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+        button.quiet{color:var(--muted)}
+        .lbl{font-size:11.5px;color:var(--faint);margin:18px 0 8px;letter-spacing:.04em}
+        .back{display:block;text-align:center;margin-top:22px;padding:11px;border:1px solid var(--line);
+            border-radius:11px;color:var(--fg);font-size:13.5px;font-weight:600;text-decoration:none}
+    </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card{% if f.phase == 'break' %} brk{% endif %}{% if not f.running %} stopped{% endif %}">
+    <div class="kicker">{% if f.phase == 'break' %}Break{% elif started %}Focus{% else %}No block running{% endif %}{% if not f.running and (started or f.phase == 'break') %} · paused{% endif %}</div>
+    <div class="big" id="left" data-secs="{{ f.remaining | round(0, 'ceil') | int }}" data-run="{{ 1 if f.running else 0 }}">{{ left }}</div>
+    <div class="sub">{{ modes[f.mode] }}{% if f.next %} &middot; {{ modes[f.next] }} next{% endif %}
+      {%- if f.phase == 'focus' and f.running %}<br>Every gated site except Music is closed until this ends.{% endif %}</div>
+
+    <div class="acts">
+      {% if started %}
+      <form method="post" action="/focus{{ qs }}"><input type="hidden" name="action" value="end">
+        <button class="main" type="submit">End this block</button></form>
+      {% endif %}
+      {% if f.running %}
+      <form method="post" action="/focus{{ qs }}"><input type="hidden" name="action" value="pause">
+        <button class="quiet" type="submit">Pause</button></form>
+      {% elif started or f.phase == 'break' %}
+      <form method="post" action="/focus{{ qs }}"><input type="hidden" name="action" value="resume">
+        <button class="quiet" type="submit">Resume</button></form>
+      {% endif %}
+      {% if f.phase == 'break' %}
+      <form method="post" action="/focus{{ qs }}"><input type="hidden" name="action" value="end">
+        <button class="quiet" type="submit">End the break</button></form>
+      {% endif %}
+    </div>
+
+    {% if not started %}
+    <div class="lbl">Start a block</div>
+    <div class="row">
+      {% for m, label in modes.items() %}
+      <form method="post" action="/focus{{ qs }}"><input type="hidden" name="action" value="start">
+        <input type="hidden" name="m" value="{{ m }}"><button type="submit"{% if m == f.mode and f.phase == 'focus' %} class="main"{% endif %}>{{ label }}</button></form>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% if back_url %}<a class="back" href="{{ back_url }}">&larr; Back to {{ back_label }}</a>{% endif %}
+</div>
+<script>
+(function(){
+  /* Seconds from the box (rounded up), anchored to this device's clock on load. Reload
+     once the deadline has passed by a margin, so the box has walked the phase on by
+     then and a fraction of a second left cannot reload in a loop; and on coming back to
+     the tab (another device may have ended the block). */
+  var el = document.getElementById("left"), secs = parseInt(el.getAttribute("data-secs"), 10);
+  function two(n){ return (n < 10 ? "0" : "") + n; }
+  if (el.getAttribute("data-run") === "1") {
+    var deadline = Date.now() + secs * 1000;
+    setInterval(function(){
+      var s = Math.round((deadline - Date.now()) / 1000);
+      if (s <= -1) { location.reload(); return; }
+      s = Math.max(0, s);
+      el.textContent = two(Math.floor(s / 60)) + ":" + two(s % 60);
+    }, 1000);
+  }
+  var hiddenAt = 0;
+  document.addEventListener("visibilitychange", function(){
+    if (document.hidden) hiddenAt = Date.now();
+    else if (hiddenAt && Date.now() - hiddenAt > 3000) location.reload();
+  });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _mmss(secs):
+    s = max(0, int(math.ceil(secs)))
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+@app.route('/focus')
+def focus_page():
+    """The focus block, on the box: its state, Start 25/5 · 50/10 · 90/20 and End this
+    block. Box origin (addon.MOVED_TO_BOX). ?fmt=json is what the desk polls. GET walks
+    the phases forward like any reader of the block, and changes nothing else."""
+    now = time.time()
+    st = focus_state(now)
+    v = focus_view(st, now)
+    if request.args.get("fmt") == "json":
+        return jsonify(v)
+    started = bool(st and st["phase"] == "focus" and st["started_at"] is not None)
+    return render_page(FOCUS_PAGE, f=v, started=started, left=_mmss(v["remaining"]),
+                       modes={m: f"{a}/{b}" for m, (a, b) in FOCUS_MODES.items()})
+
+
+@app.route('/focus', methods=['POST'])
+def focus_post():
+    """Drive the block: action = start|pause|resume|reset|pick|end, and m for start/pick.
+    POST-only, which enrols it in the cross-origin write refusal (F25); a separate rule
+    from the GET above, so the gate's plain cross-site link to the page still opens it.
+    An unknown action or mode is a 400, never a default."""
+    action = request.form.get("action", "")
+    m = request.form.get("m", "")
+    if action not in FOCUS_ACTIONS:
+        return ("unknown action", 400, {"Content-Type": "text/plain; charset=utf-8"})
+    if (action in ("start", "pick") or m) and m not in FOCUS_MODES:
+        return ("unknown mode", 400, {"Content-Type": "text/plain; charset=utf-8"})
+    now = time.time()
+    st = focus_act(action, m or None, now)
+    if request.args.get("fmt") == "json":
+        return jsonify(focus_view(st, now))
+    return redirect("/focus" + back_to_gate()["qs"], code=303)
 
 
 @app.route('/cpu')

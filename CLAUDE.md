@@ -14,7 +14,7 @@ usually need checking against both.
 | Boundary | What lives there |
 |---|---|
 | **Gated-site origin** (`https://www.reddit.com/budget/*`) | The gate, the session endpoints, `/feed`. **Five endpoints against a cap of 8** (cap set 2026-08-02 with the set at 7; `/worth` took the last slot on 08-03; `/study` and `/exit` left with study mode on 09-16, the first time the number had gone *down*; `/worth` left on 10-17 with the question it served). Three slots free is not permission to spend them — the cap exists because any script on that site, including its ads, is same-origin with all of it. |
-| **Box origin** (`http://<box>:5000`) | The dashboard: `/stats`, `/health`, `/devices`, `/remaining`, `/boot-ack`. Cross-origin from every gated site, which **is** the control for *reading* (F9). It is not a control for *writing* — Flask refuses cross-origin writes itself (F25). Do not put these back behind the proxy. |
+| **Box origin** (`http://<box>:5000`) | The dashboard: `/stats`, `/health`, `/devices`, `/remaining`, `/boot-ack`, plus the desk phone's `/desk` and the pomodoro `/focus` (GET page/JSON, and a separate POST rule to drive it). Cross-origin from every gated site, which **is** the control for *reading* (F9). It is not a control for *writing* — Flask refuses cross-origin writes itself (F25). Do not put these back behind the proxy. |
 | **Loopback** `127.0.0.1:5000` | Flask. The addon reaches it here; this listener must never depend on the tailnet. |
 | **Privileged** | Exactly one sudo rule: an `iptables` counter read. Services run as `cooldownapp` / `cooldownproxy`, no shell, no password. |
 | **The trust anchor** | The CA at `/var/lib/cooldown/mitmproxy`, mode 700. Never leaves the box, never enters git. `cooldown-cawatch` alerts on any read of the private half outside the proxy's own startup — it reports *that* a read happened, never *who*, and an offline copy of the SD card produces no event at all. |
@@ -26,6 +26,12 @@ usually need checking against both.
   changes state, declare a non-GET method: the box-side check keys off `url_map`, so
   declaring `methods=['POST']` is what enrols it (F25). A state-changing GET-only route
   is guarded by nothing — don't write one.
+  **One recorded exception: the focus phase walk.** `GET /focus` and the gate's `GET /budget`
+  (through `focus_left()`) persist the walked focus block. They only save what the clock has
+  already decided (the next phase and its `focus_log` entry, in one WATCHed transaction), so a
+  cross-site GET can at most get an ending recorded earlier than the next reader would; nothing
+  the request carries changes the outcome. Everything that changes the block goes through
+  `POST /focus`, which the cross-origin refusal covers. Don't widen this to anything else.
 - **New listener** → bind loopback + `tailscale0`. Never `0.0.0.0`; `COOLDOWN_LISTEN` is
   the Docker-only override, safe there only because compose publishes to host loopback.
 - **Comparing a hostname** → `addon.host_matches()`. Nowhere else.
