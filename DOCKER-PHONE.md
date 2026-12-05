@@ -155,6 +155,7 @@ If a layer fails, the one below it is fine — so you only ever debug one thing.
 | Phone has no internet after selecting the exit node | The exit node isn't approved yet (step 3), or the container isn't forwarding — check `docker compose -f docker-compose.tailscale.yml logs cooldown` for the iptables/tailscale lines. |
 | Sites load but no gate | CA not trusted on the phone (redo step 5, incl. the iPhone "trust" toggle), or the exit node isn't actually selected on the phone. |
 | YouTube slips through | QUIC — should be blocked by the container's rules; confirm `$C exec cooldown iptables -t mangle -S FORWARD` shows the `udp --dport 443 -j DROP` line. |
+| Phone suddenly has no internet; Tailscale shows *MagicSock Function Not Running* (`ReceiveIPv4`) | The phone's own Tailscale client stopped receiving packets. The exit node owns the default route, so everything fails, not just the gate. **Toggle Tailscale off and straight back on** in the app — don't leave it off, which also takes you out from under the gate, unnoticed. If it recurs, send a bug report from the Tailscale app *before* toggling, and keep the Tailscale app up to date. |
 | Gate vanishes randomly | Your computer slept / dropped off wifi. This is the always-on problem — the reason a Pi is better. |
 | `/dev/net/tun` errors on build/run | Your Docker can't pass the tun device (rare on Docker Desktop; more common on locked-down hosts). |
 

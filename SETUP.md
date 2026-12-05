@@ -82,6 +82,14 @@ Never commit or share the CA. See SECURITY.md.
 - Make the box an **exit node** (`tailscale up --advertise-exit-node`, approve it
   in the admin console) and select it as the exit node on your devices. Now all
   device traffic flows through the box, on cellular too.
+- **If the phone suddenly loses all internet** and the Tailscale app shows
+  *MagicSock Function Not Running* (`ReceiveIPv4`), the phone's own Tailscale client has
+  stopped receiving packets. The box is fine. The exit node owns the default route, so
+  everything fails at once. Toggle Tailscale off and straight back on in the app. Don't
+  leave it off to get online: that also takes you out from under the gate, and the box
+  can't tell "Tailscale off" apart from no signal, so nothing alerts. If it recurs, send
+  a bug report from the Tailscale app *before* toggling, and note when it happened and
+  on which network.
 
 ## 5. Redirect + QUIC block
 
